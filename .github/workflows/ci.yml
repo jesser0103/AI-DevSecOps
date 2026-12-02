@@ -81,6 +81,10 @@ jobs:
         run: |
           python -c 'import json, os; data=json.load(open("security-results.sarif", encoding="utf-8")); count=sum(len(run.get("results", [])) for run in data["runs"]); status="PASS" if count == 0 else "FAIL"; summary=open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8"); summary.write(f"## Custom security scan: {status}\n\nFindings: {count}\n"); summary.close()'
 
+      - name: Annotate findings in workflow
+        if: always() && hashFiles('security-results.sarif') != ''
+        run: python scripts/sarif_annotations.py security-results.sarif
+
       - name: Upload SARIF to GitHub code scanning
         if: >-
           always() &&
@@ -91,3 +95,4 @@ jobs:
         with:
           sarif_file: security-results.sarif
           category: security-py-custom-scan
+          wait-for-processing: false
