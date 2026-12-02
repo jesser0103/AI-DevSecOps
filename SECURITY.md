@@ -6,7 +6,7 @@ It is not a hardened product and has not been independently audited.
 
 ## Supported versions
 
-Only the `master` branch is supported. There are no tagged releases with security fixes.
+Only the `main` branch is supported. There are no tagged releases with security fixes.
 
 ## Reporting a vulnerability
 
