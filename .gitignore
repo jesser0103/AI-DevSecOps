@@ -1,0 +1,187 @@
+# AI Operation Center - .gitignore
+# Python 3.12+ Security Validator
+
+# =============================================================================
+# PYTHON
+# =============================================================================
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Unit test / coverage
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+
+# Type checkers
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pytype/
+
+# Ruff
+.ruff_cache/
+
+# =============================================================================
+# ENVIRONMENT & SECRETS
+# =============================================================================
+
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+secrets/
+
+# =============================================================================
+# IDE & EDITORS
+# =============================================================================
+
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.spyderproject
+.spyproject
+
+# =============================================================================
+# OS FILES
+# =============================================================================
+
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+
+# =============================================================================
+# LOGS & TEMP
+# =============================================================================
+
+logs/
+*.log
+tmp/
+temp/
+*.tmp
+
+# =============================================================================
+# AI AGENT FILES
+# =============================================================================
+
+.claude/
+.claudeignore
+.windsurf/
+
+# =============================================================================
+# PROJECT-SPECIFIC IGNORES
+# =============================================================================
+
+# Old test files (cleaned up)
+test_vulnerability.py
+test_vulnerability.js
+test_vulnerability.tsx
+adversarial_test.ts
+adversarial_test.mjs
+adversarial_test_simple.js
+adversarial_test_enhanced.mjs
+adversarial_test_3layer.mjs
+
+# Agent OS working directories
+agent-os/commands/
+agent-os/specs/
+agent-os/standards/
+
+# Security scan artifacts
+.scan-results/
+.vulnerability-reports/
+security_audit.log
+
+# =============================================================================
+# LARGE / BINARY FILES
+# =============================================================================
+
+# Archives
+*.zip
+*.tar.gz
+*.rar
+*.7z
+*.tgz
+
+# AI model files
+*.model
+*.pkl
+*.joblib
+*.h5
+*.pb
+*.onnx
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# =============================================================================
+# DOCUMENTATION ARTIFACTS
+# =============================================================================
+
+docs/generated/
+api-docs/
+site/
+
+# =============================================================================
+# LEGACY NODE.JS (removed but keep ignores for safety)
+# =============================================================================
+
+node_modules/
+package-lock.json
+yarn.lock
+*.tsbuildinfo

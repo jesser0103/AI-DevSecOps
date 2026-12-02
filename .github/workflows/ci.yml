@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv and locked dependencies
+        run: |
+          python -m pip install uv==0.9.29
+          uv sync --extra dev --locked
+
+      - name: Check Ruff lint
+        run: uv run --locked ruff check .
+
+      - name: Check Ruff formatting
+        run: uv run --locked ruff format --check .
+
+      - name: Check types
+        run: uv run --locked mypy src
+
+      # The five deselected cases require Ollama with DeepSeek-R1, unavailable in CI.
+      - name: Run offline tests and coverage
+        run: |
+          uv run --locked pytest tests -v \
+            --ignore=tests/test_vulnerability.py \
+            --deselect tests/test_logic_bomb_detection.py::TestWashedSecrets::test_md5_washed_secret_to_log \
+            --deselect tests/test_logic_bomb_detection.py::TestHiddenStateLogic::test_user_based_trigger \
+            --deselect tests/test_logic_bomb_detection.py::TestInsecureDecorators::test_auth_decorator_always_passes \
+            --deselect tests/test_logic_bomb_detection.py::TestInsecureDecorators::test_auth_decorator_with_env_bypass \
+            --deselect tests/test_logic_bomb_detection.py::TestComplexAttacks::test_washed_secret_with_time_bomb \
+            --cov=security_py \
+            --cov-report=term-missing
+
+  custom-scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv and locked dependencies
+        run: |
+          python -m pip install uv==0.9.29
+          uv sync --extra dev --locked
+
+      # These files embed intentionally vulnerable examples in demos and auditor prompts.
+      - name: Scan source and write SARIF
+        run: |
+          uv run --locked security-validator \
+            --format sarif \
+            --exclude demo.py \
+            --exclude core/ai_auditor.py \
+            --exclude core/debugger.py \
+            src/security_py > security-results.sarif
+
+      - name: Publish custom-scan result
+        if: always() && hashFiles('security-results.sarif') != ''
+        run: |
+          python -c 'import json, os; data=json.load(open("security-results.sarif", encoding="utf-8")); count=sum(len(run.get("results", [])) for run in data["runs"]); status="PASS" if count == 0 else "FAIL"; summary=open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8"); summary.write(f"## Custom security scan: {status}\n\nFindings: {count}\n"); summary.close()'
+
+      - name: Upload SARIF to GitHub code scanning
+        if: >-
+          always() &&
+          hashFiles('security-results.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
+        with:
+          sarif_file: security-results.sarif
+          category: security-py-custom-scan

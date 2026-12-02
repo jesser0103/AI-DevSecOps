@@ -1,0 +1,32 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: Ruff check
+        entry: python -m ruff check .
+        language: system
+        pass_filenames: false
+      - id: ruff-format
+        name: Ruff format check
+        entry: python -m ruff format --check .
+        language: system
+        pass_filenames: false
+      - id: mypy
+        name: MyPy
+        entry: python -m mypy src
+        language: system
+        pass_filenames: false
+      - id: pytest-offline
+        name: Offline pytest subset
+        entry: >-
+          python -m pytest tests -v
+          --ignore=tests/test_vulnerability.py
+          --deselect=tests/test_logic_bomb_detection.py::TestWashedSecrets::test_md5_washed_secret_to_log
+          --deselect=tests/test_logic_bomb_detection.py::TestHiddenStateLogic::test_user_based_trigger
+          --deselect=tests/test_logic_bomb_detection.py::TestInsecureDecorators::test_auth_decorator_always_passes
+          --deselect=tests/test_logic_bomb_detection.py::TestInsecureDecorators::test_auth_decorator_with_env_bypass
+          --deselect=tests/test_logic_bomb_detection.py::TestComplexAttacks::test_washed_secret_with_time_bomb
+          --cov=security_py
+          --cov-report=term-missing
+        language: system
+        pass_filenames: false
