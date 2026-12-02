@@ -95,3 +95,4 @@ jobs:
         with:
           sarif_file: security-results.sarif
           category: security-py-custom-scan
+          wait-for-processing: false
