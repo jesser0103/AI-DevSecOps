@@ -432,6 +432,11 @@ python -m security_py.core.debugger app.py --explain
 
 ## 🔧 CI/CD Integration
 
+The GitHub Actions workflow also scans the repository and `uv.lock` with Trivy
+for vulnerabilities, secrets, licences, and misconfigurations. It reports all
+severities and blocks HIGH or CRITICAL findings; Trivy's SARIF report is
+uploaded to Code Scanning and retained as a workflow artifact.
+
 ```yaml
 # GitHub Actions
 - name: Security Scan
