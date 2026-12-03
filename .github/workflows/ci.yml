@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
@@ -97,6 +98,15 @@ jobs:
           category: security-py-custom-scan
           wait-for-processing: false
 
+      - name: Upload custom SARIF report artifact
+        if: always() && hashFiles('security-results.sarif') != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: security-validator-sarif
+          path: security-results.sarif
+          if-no-files-found: error
+          retention-days: 30
+
   supply-chain:
     runs-on: ubuntu-latest
     permissions:
@@ -111,6 +121,7 @@ jobs:
           scan-type: fs
           scan-ref: .
           scanners: vuln,misconfig,secret,license
+          version: v0.70.0
           severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           format: sarif
           output: trivy-results.sarif
@@ -122,6 +133,7 @@ jobs:
           scan-type: fs
           scan-ref: .
           scanners: vuln,misconfig,secret,license
+          version: v0.70.0
           severity: HIGH,CRITICAL
           format: table
           exit-code: "1"
@@ -172,5 +184,92 @@ jobs:
         with:
           name: security-py-dist-${{ github.sha }}
           path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  attest:
+    needs: [quality, custom-scan, supply-chain, build]
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download Python distributions
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: security-py-dist-${{ github.sha }}
+          path: dist
+
+      - name: Download custom SARIF report
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: security-validator-sarif
+          path: reports/custom
+
+      - name: Download Trivy SARIF report
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: trivy-supply-chain-report
+          path: reports/trivy
+
+      - name: Generate CycloneDX SBOM
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: uv.lock
+          scanners: vuln
+          version: v0.70.0
+          format: cyclonedx
+          output: sbom.cdx.json
+          exit-code: "0"
+
+      - name: Create security receipt
+        run: |
+          python scripts/create_security_receipt.py \
+            --commit-sha "$GITHUB_SHA" \
+            --trivy-version 0.70.0 \
+            --artifact dist/*.whl \
+            --artifact dist/*.tar.gz \
+            --custom-sarif reports/custom/security-results.sarif \
+            --trivy-sarif reports/trivy/trivy-results.sarif \
+            --sbom sbom.cdx.json \
+            --output security-receipt.json
+
+      - name: Attest package provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+          sbom-path: sbom.cdx.json
+
+      - name: Attest security receipt
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+          predicate-type: https://ai-devsecops.dev/attestations/security-receipt/v1
+          predicate-path: security-receipt.json
+
+      - name: Upload security evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: security-evidence-${{ github.sha }}
+          path: |
+            sbom.cdx.json
+            security-receipt.json
           if-no-files-found: error
           retention-days: 30
