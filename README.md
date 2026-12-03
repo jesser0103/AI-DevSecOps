@@ -437,7 +437,9 @@ for vulnerabilities, secrets, licences, and misconfigurations. It reports all
 severities and blocks HIGH or CRITICAL findings; Trivy's SARIF report is
 uploaded to Code Scanning and retained as a workflow artifact. The package
 build runs only after quality and security checks pass, then retains the wheel
-and source distribution as workflow artifacts.
+and source distribution as workflow artifacts. Pushes to `main` and version
+tags also receive a CycloneDX SBOM, a digest-backed security receipt, and
+GitHub build/SBOM attestations; pull requests do not publish attestations.
 
 ```yaml
 # GitHub Actions
