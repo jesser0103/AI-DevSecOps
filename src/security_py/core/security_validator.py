@@ -36,6 +36,13 @@ from ..types.violations import (
 )
 from .scan_engine import ScanEngine
 from .shell_guard import ShellGuard
+from .suppressions import (
+    SuppressedFinding,
+    Suppression,
+    apply_suppressions,
+    deduplicate_violations,
+    load_suppressions_from_file,
+)
 from .taint_visitor import TaintVisitor
 
 
@@ -62,6 +69,9 @@ class ValidatorConfig:
     max_scan_duration_ms: int = 60000
     file_extensions: tuple[str, ...] = (".py",)
     exclude_patterns: tuple[str, ...] = ()
+    suppressions: tuple[Suppression, ...] = ()
+    suppressions_path: str | None = None
+    deduplicate_findings: bool = True
     agent_id: str = "security-validator"  # Agent attribution for SOC Ledger
     db_path: str = "security_ledger.db"  # SQLite database path
 
@@ -91,6 +101,8 @@ class EnhancedValidationResult(ValidationResult):
     ai_confidence: float = 0.0
     ai_agrees_with_ast: bool = True
     scan_record_id: int | None = None  # SOC Ledger record ID
+    suppressed_findings: list[SuppressedFinding] = field(default_factory=list)
+    expired_suppressions: list[Suppression] = field(default_factory=list)
 
 
 class SecurityValidator:
@@ -133,7 +145,53 @@ class SecurityValidator:
         # Layer 5: SOC Ledger (lazy initialization)
         self._soc_ledger: SOCLedger | None = None
 
+        loaded_suppressions: list[Suppression] = list(self.config.suppressions)
+        if self.config.suppressions_path:
+            loaded_suppressions.extend(
+                load_suppressions_from_file(self.config.suppressions_path, strict=True).suppressions
+            )
+        self._suppressions: tuple[Suppression, ...] = tuple(loaded_suppressions)
+
         self._is_scanning = False
+
+    def _deduplicate_layers(
+        self,
+        deterministic_violations: list[SecurityViolation],
+        semantic_violations: list[SemanticViolation],
+        operational_violations: list[OperationalViolation],
+        *,
+        project_path: str | None,
+    ) -> tuple[
+        list[SecurityViolation],
+        list[SemanticViolation],
+        list[OperationalViolation],
+    ]:
+        """Deduplicate per-layer findings while preserving each layer's specific violation type."""
+        if not self.config.deduplicate_findings:
+            return deterministic_violations, semantic_violations, operational_violations
+        return (
+            deduplicate_violations(deterministic_violations, project_path=project_path),
+            deduplicate_violations(semantic_violations, project_path=project_path),
+            deduplicate_violations(operational_violations, project_path=project_path),
+        )
+
+    def _finalize_all_violations(
+        self,
+        deterministic_violations: list[SecurityViolation],
+        semantic_violations: list[SemanticViolation],
+        operational_violations: list[OperationalViolation],
+        *,
+        project_path: str | None,
+    ) -> list[SecurityViolation]:
+        """Combine layer findings and optionally deduplicate across the combined list."""
+        combined: list[SecurityViolation] = [
+            *deterministic_violations,
+            *semantic_violations,
+            *operational_violations,
+        ]
+        if self.config.deduplicate_findings:
+            return deduplicate_violations(combined, project_path=project_path)
+        return combined
 
     def validate_content(
         self,
@@ -178,12 +236,42 @@ class SecurityValidator:
             operational_violations = self._scan_shell_commands(content, file_path)
             print(f"   Found {len(operational_violations)} operational violations")
 
-        # Combine all violations
-        all_violations: list[SecurityViolation] = [
-            *deterministic_violations,
-            *semantic_violations,
-            *operational_violations,
-        ]
+        # Combine, deduplicate, and apply active time-bound suppressions
+        project_path = context.project_path
+        deterministic_violations, semantic_violations, operational_violations = (
+            self._deduplicate_layers(
+                deterministic_violations,
+                semantic_violations,
+                operational_violations,
+                project_path=project_path,
+            )
+        )
+
+        suppressed_findings: list[SuppressedFinding] = []
+        expired_suppressions: list[Suppression] = []
+        if self._suppressions:
+            suppression_outcome = apply_suppressions(
+                [*deterministic_violations, *semantic_violations, *operational_violations],
+                self._suppressions,
+                project_path=project_path,
+            )
+            suppressed_ids = {id(item.violation) for item in suppression_outcome.suppressed}
+            deterministic_violations = [
+                v for v in deterministic_violations if id(v) not in suppressed_ids
+            ]
+            semantic_violations = [v for v in semantic_violations if id(v) not in suppressed_ids]
+            operational_violations = [
+                v for v in operational_violations if id(v) not in suppressed_ids
+            ]
+            suppressed_findings = suppression_outcome.suppressed
+            expired_suppressions = suppression_outcome.expired
+
+        all_violations = self._finalize_all_violations(
+            deterministic_violations,
+            semantic_violations,
+            operational_violations,
+            project_path=project_path,
+        )
 
         scan_duration_ms = (time.time() - start_time) * 1000
 
@@ -230,6 +318,8 @@ class SecurityValidator:
             review_status=review_status,
             ai_confidence=ai_confidence,
             ai_agrees_with_ast=ai_agrees_with_ast,
+            suppressed_findings=suppressed_findings,
+            expired_suppressions=expired_suppressions,
         )
 
         # Layer 5: Persistence - Log to SOC Ledger
@@ -331,6 +421,8 @@ class SecurityValidator:
         all_deterministic: list[SecurityViolation] = []
         all_semantic: list[SemanticViolation] = []
         all_operational: list[OperationalViolation] = []
+        all_suppressed: list[SuppressedFinding] = []
+        all_expired: list[Suppression] = []
 
         file_count = 0
         for file_path in directory.rglob("*"):
@@ -353,10 +445,28 @@ class SecurityValidator:
             all_deterministic.extend(result.deterministic_violations)
             all_semantic.extend(result.semantic_violations)
             all_operational.extend(result.operational_violations)
+            all_suppressed.extend(result.suppressed_findings)
+            all_expired.extend(result.expired_suppressions)
 
         print(f"\n📊 Scanned {file_count} Python files")
 
-        all_violations = [*all_deterministic, *all_semantic, *all_operational]
+        all_deterministic, all_semantic, all_operational = self._deduplicate_layers(
+            all_deterministic,
+            all_semantic,
+            all_operational,
+            project_path=context.project_path,
+        )
+        all_violations = self._finalize_all_violations(
+            all_deterministic,
+            all_semantic,
+            all_operational,
+            project_path=context.project_path,
+        )
+        expired_suppressions = (
+            list(dict.fromkeys(all_expired))
+            if all_expired
+            else [s for s in self._suppressions if not s.is_active()]
+        )
         scan_duration_ms = (time.time() - start_time) * 1000
 
         has_blocking = any(v.severity in (Severity.CRITICAL, Severity.HIGH) for v in all_violations)
@@ -375,6 +485,8 @@ class SecurityValidator:
             deterministic_violations=all_deterministic,
             semantic_violations=all_semantic,
             operational_violations=all_operational,
+            suppressed_findings=all_suppressed,
+            expired_suppressions=expired_suppressions,
         )
 
     def validate_shell_command(
@@ -713,6 +825,13 @@ def main() -> None:
         metavar="PATTERN",
         help="Exclude a path pattern relative to the scanned directory (repeatable)",
     )
+    parser.add_argument(
+        "--suppressions",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Path to JSON file of time-bound finding suppressions",
+    )
 
     args = parser.parse_args()
 
@@ -720,6 +839,7 @@ def main() -> None:
         exit_on_critical=False,
         enforcement_mode=args.mode,
         exclude_patterns=tuple(args.exclude),
+        suppressions_path=args.suppressions,
     )
 
     validator = SecurityValidator(config)
@@ -747,6 +867,9 @@ def main() -> None:
                 "total": result.layer_breakdown.total,
             },
             "violations": [violation.to_dict() for violation in result.violations],
+            "suppressed_count": len(result.suppressed_findings),
+            "suppressed_findings": [item.to_dict() for item in result.suppressed_findings],
+            "expired_suppressions": [item.to_dict() for item in result.expired_suppressions],
         }
 
     print(json.dumps(report, indent=2))

@@ -621,7 +621,7 @@ class TaintVisitor(ast.NodeVisitor):
             rebound_names=rebound_names,
             enclosing_states={"": module_state},
         )
-        reported_flows: set[tuple[int, int, str, DataSinkType]] = set()
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]] = set()
         _, violations, _ = self._analyze_statements(
             tree.body,
             module_state,
@@ -770,7 +770,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation]]:
         if isinstance(expression, ast.Name):
             return state.read_path(expression.id), []
@@ -872,7 +872,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation]]:
         targets = self._resolve_call_symbols(expression.func, state, scope, analysis)
         if len(targets) == 1:
@@ -924,7 +924,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation]]:
         if isinstance(target, _ExternalSymbol):
             sink = self._sink_from_symbol(target, expression)
@@ -1038,7 +1038,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation]]:
 
         if isinstance(expression.func, ast.Attribute):
@@ -1101,7 +1101,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation]]:
         findings: list[SemanticViolation] = []
         attrs: dict[str, list[TaintRecord]] = {}
@@ -1229,7 +1229,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation]]:
         records: list[TaintRecord] = []
         findings: list[SemanticViolation] = []
@@ -1266,7 +1266,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation]]:
         comp_state = state.copy()
         findings: list[SemanticViolation] = []
@@ -1319,7 +1319,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
         *,
         skip_first_parameter: bool = False,
     ) -> tuple[dict[str, _ExprValue], list[tuple[str, str]], list[SemanticViolation]]:
@@ -1374,7 +1374,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation]]:
         function = analysis.functions[function_name]
         parameter_values, write_back_targets, findings = self._bind_call_arguments(
@@ -1405,7 +1405,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation]]:
         init_name = f"{class_name}.__init__"
         if init_name not in analysis.functions:
@@ -1463,7 +1463,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation]]:
         method = analysis.functions[method_name]
         decorators = {d.id for d in method.decorator_list if isinstance(d, ast.Name)}
@@ -1622,7 +1622,7 @@ class TaintVisitor(ast.NodeVisitor):
         caller_state: _ScopeState,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation], _ScopeState]:
         if function_name in call_stack[:-1]:
             return _ExprValue(), [], caller_state.copy()
@@ -1709,7 +1709,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
         """Analyze statements sequentially, returning return values, findings, and termination."""
         returned_values: list[_ExprValue] = []
@@ -1745,7 +1745,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
         if isinstance(statement, ast.Import):
             for alias in statement.names:
@@ -1930,7 +1930,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
         _, test_findings = self._evaluate_expression(
             statement.test,
@@ -1978,7 +1978,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
         """Conservatively analyze a for/while loop over zero or up to three bounded passes."""
         violations: list[SemanticViolation] = []
@@ -2061,7 +2061,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
         violations: list[SemanticViolation] = []
         for item in statement.items:
@@ -2095,7 +2095,7 @@ class TaintVisitor(ast.NodeVisitor):
         scope: str,
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
         try_state = state.copy()
         except_snapshots: list[_ScopeState] = [state.copy()]
@@ -2249,13 +2249,19 @@ class TaintVisitor(ast.NodeVisitor):
         self,
         sink: DataSink,
         taints: list[TaintRecord],
-        reported_flows: set[tuple[int, int, str, DataSinkType]],
+        reported_flows: set[tuple[int, int, int, str, DataSinkType]],
     ) -> list[SemanticViolation]:
         violations: list[SemanticViolation] = []
         for taint in taints:
             if sink.sink_type in taint.sanitized_for:
                 continue
-            flow_key = (sink.line, taint.source.line, taint.variable, sink.sink_type)
+            flow_key = (
+                sink.line,
+                sink.col,
+                taint.source.line,
+                taint.source.name,
+                sink.sink_type,
+            )
             if flow_key in reported_flows:
                 continue
             reported_flows.add(flow_key)

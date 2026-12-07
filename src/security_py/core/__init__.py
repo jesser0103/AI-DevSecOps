@@ -16,6 +16,19 @@ from .scan_engine import OWASP_LLM_PATTERNS, ScanEngine, SecurityPattern
 from .security_validator import ReviewStatus, SecurityValidator
 from .shell_guard import ShellGuard
 from .soc_ledger import ProvenanceRecord, ScanRecord, SecurityLevel, SOCLedger
+from .suppressions import (
+    RejectedSuppression,
+    SuppressedFinding,
+    Suppression,
+    SuppressionLoadResult,
+    SuppressionOutcome,
+    SuppressionValidationError,
+    apply_suppressions,
+    deduplicate_violations,
+    load_suppressions_from_dicts,
+    load_suppressions_from_file,
+    rule_id_for_violation,
+)
 from .taint_visitor import TaintedData, TaintVisitor
 
 __all__ = [
@@ -34,6 +47,7 @@ __all__ = [
     "PolicyException",
     "PolicyType",
     "ProvenanceRecord",
+    "RejectedSuppression",
     "ReviewStatus",
     "SOCLedger",
     "ScanEngine",
@@ -44,9 +58,19 @@ __all__ = [
     "SecurityPattern",
     "SecurityValidator",
     "ShellGuard",
+    "SuppressedFinding",
+    "Suppression",
+    "SuppressionLoadResult",
+    "SuppressionOutcome",
+    "SuppressionValidationError",
     "TaintTrace",
     "TaintVisitor",
     "TaintedData",
+    "apply_suppressions",
     "create_debug_context",
+    "deduplicate_violations",
     "explain_violation",
+    "load_suppressions_from_dicts",
+    "load_suppressions_from_file",
+    "rule_id_for_violation",
 ]
