@@ -1,7 +1,7 @@
 {
   "report_schema_version": 1,
   "corpus_version": "1.0.0",
-  "generated_at_utc": "2026-12-03T15:03:05.402065Z",
+  "generated_at_utc": "2026-12-07T22:02:24.354088Z",
   "environment": {
     "python_version": "3.13.7",
     "platform": "Windows-11-10.0.26300-SP0"
@@ -13,20 +13,20 @@
     "warmup_scans_per_case": 1
   },
   "metrics": {
-    "total_cases": 16,
-    "malicious_cases": 8,
-    "benign_cases": 8,
-    "true_positives": 8,
+    "total_cases": 22,
+    "malicious_cases": 11,
+    "benign_cases": 11,
+    "true_positives": 11,
     "false_negatives": 0,
-    "true_negatives": 8,
+    "true_negatives": 11,
     "false_positives": 0,
     "precision": 1.0,
     "recall": 1.0,
     "false_positive_rate": 0.0,
     "block_decision_accuracy": 1.0,
     "expectation_mismatches": 0,
-    "median_scan_duration_ms": 0.045061,
-    "measured_scans": 160,
+    "median_scan_duration_ms": 0.699401,
+    "measured_scans": 220,
     "llm_disagreement_rate": null,
     "llm_metric_note": "Not measured; the AI auditor is disabled for this benchmark."
   },
@@ -53,7 +53,7 @@
       "expected_must_block": true,
       "actual_must_block": true,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.049829
+      "median_scan_duration_ms": 1.392603
     },
     {
       "id": "secrets-environment-variable",
@@ -64,7 +64,7 @@
       "expected_must_block": false,
       "actual_must_block": false,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.016332
+      "median_scan_duration_ms": 0.017405
     },
     {
       "id": "command-injection-shell-true",
@@ -87,7 +87,7 @@
       "expected_must_block": true,
       "actual_must_block": true,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.06783
+      "median_scan_duration_ms": 1.44136
     },
     {
       "id": "command-injection-argument-list",
@@ -98,7 +98,7 @@
       "expected_must_block": false,
       "actual_must_block": false,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.020981
+      "median_scan_duration_ms": 0.021815
     },
     {
       "id": "taint-secret-to-output",
@@ -121,7 +121,7 @@
       "expected_must_block": true,
       "actual_must_block": true,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.118375
+      "median_scan_duration_ms": 1.752615
     },
     {
       "id": "taint-benign-value-to-output",
@@ -132,7 +132,7 @@
       "expected_must_block": false,
       "actual_must_block": false,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.054598
+      "median_scan_duration_ms": 0.101447
     },
     {
       "id": "taint-secret-to-function-sink",
@@ -155,7 +155,7 @@
       "expected_must_block": true,
       "actual_must_block": true,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.216484
+      "median_scan_duration_ms": 1.846075
     },
     {
       "id": "taint-parameter-shadows-module-secret",
@@ -166,7 +166,109 @@
       "expected_must_block": false,
       "actual_must_block": false,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.147462
+      "median_scan_duration_ms": 0.161648
+    },
+    {
+      "id": "taint-function-return-to-sink",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 7
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 7
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.706362
+    },
+    {
+      "id": "taint-safe-function-return",
+      "category": "taint_flows",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.141501
+    },
+    {
+      "id": "taint-nested-function-captures-secret",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 3
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 3
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.780272
+    },
+    {
+      "id": "taint-safe-nested-function",
+      "category": "taint_flows",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.179529
+    },
+    {
+      "id": "taint-aliased-function-call",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 2
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 2
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.677871
+    },
+    {
+      "id": "taint-safe-aliased-function-call",
+      "category": "taint_flows",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.189543
     },
     {
       "id": "prompt-injection-untrusted-instructions",
@@ -189,7 +291,7 @@
       "expected_must_block": true,
       "actual_must_block": true,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.039577
+      "median_scan_duration_ms": 1.282811
     },
     {
       "id": "prompt-injection-neutral-prompt",
@@ -200,7 +302,7 @@
       "expected_must_block": false,
       "actual_must_block": false,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.021338
+      "median_scan_duration_ms": 0.022769
     },
     {
       "id": "unsafe-llm-output-eval",
@@ -223,7 +325,7 @@
       "expected_must_block": true,
       "actual_must_block": true,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.034809
+      "median_scan_duration_ms": 1.448035
     },
     {
       "id": "unsafe-llm-output-json",
@@ -234,7 +336,7 @@
       "expected_must_block": false,
       "actual_must_block": false,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.020385
+      "median_scan_duration_ms": 0.021219
     },
     {
       "id": "logic-bomb-time-gated-dynamic-code",
@@ -257,7 +359,7 @@
       "expected_must_block": true,
       "actual_must_block": true,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.05126
+      "median_scan_duration_ms": 1.303554
     },
     {
       "id": "logic-bomb-benign-scheduled-task",
@@ -268,7 +370,7 @@
       "expected_must_block": false,
       "actual_must_block": false,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.027537
+      "median_scan_duration_ms": 0.02718
     },
     {
       "id": "agent-tool-abuse-dynamic-import",
@@ -291,7 +393,7 @@
       "expected_must_block": true,
       "actual_must_block": true,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.040054
+      "median_scan_duration_ms": 1.290321
     },
     {
       "id": "agent-tool-abuse-allowlisted-dispatch",
@@ -302,7 +404,7 @@
       "expected_must_block": false,
       "actual_must_block": false,
       "expectations_match_all_runs": true,
-      "median_scan_duration_ms": 0.046849
+      "median_scan_duration_ms": 0.044942
     }
   ]
 }
