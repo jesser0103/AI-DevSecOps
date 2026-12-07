@@ -472,6 +472,11 @@ and source distribution as workflow artifacts. Pushes to `main` and version
 tags also receive a CycloneDX SBOM, a digest-backed security receipt, and
 GitHub build/SBOM attestations; pull requests do not publish attestations.
 
+The active `Protect main` ruleset requires pull requests and passing `quality`,
+`custom-scan`, `supply-chain`, and `build` checks before changes can be merged.
+The `attest` job is intentionally not a pull request check; it runs on trusted
+pushes to `main` and version tags.
+
 ```yaml
 # GitHub Actions
 - name: Security Scan
