@@ -114,6 +114,82 @@ dispatch(api_key)
     assert findings == []
 
 
+@pytest.mark.xfail(
+    reason=(
+        "Static alias resolution follows the last textual assignment across "
+        "branches rather than control-flow-sensitive paths."
+    ),
+    strict=True,
+)
+def test_branched_alias_reassignment_measures_static_last_assignment_limitation() -> None:
+    source = """\
+def emit_value(value):
+    print(value)
+
+def ignore_value(value):
+    pass
+
+if flag:
+    dispatch = emit_value
+else:
+    dispatch = ignore_value
+api_key = "SyntheticSecretBranchAlias123"
+dispatch(api_key)
+"""
+    context = ScanContext(project_path=".", phase="TEST", developer_id="pytest")
+
+    findings = TaintVisitor().analyze(source, context, "branched_alias_limitation.py")
+
+    assert len(findings) == 1
+    assert findings[0].line == 2
+    assert findings[0].severity is Severity.CRITICAL
+
+
+def test_branched_alias_reassignment_detects_sink_when_assigned_last() -> None:
+    source = """\
+def emit_value(value):
+    print(value)
+
+def ignore_value(value):
+    pass
+
+dispatch = ignore_value
+if flag:
+    dispatch = emit_value
+api_key = "SyntheticSecretBranchAliasLast123"
+dispatch(api_key)
+"""
+    context = ScanContext(project_path=".", phase="TEST", developer_id="pytest")
+
+    findings = TaintVisitor().analyze(source, context, "branched_alias_last.py")
+
+    assert len(findings) == 1
+    assert findings[0].line == 2
+    assert findings[0].severity is Severity.CRITICAL
+
+
+def test_branched_alias_reassignment_across_safe_handlers_is_not_flagged() -> None:
+    source = """\
+def ignore_first(value):
+    pass
+
+def ignore_second(value):
+    pass
+
+if flag:
+    dispatch = ignore_first
+else:
+    dispatch = ignore_second
+api_key = "SyntheticSecretBranchAliasSafe123"
+dispatch(api_key)
+"""
+    context = ScanContext(project_path=".", phase="TEST", developer_id="pytest")
+
+    findings = TaintVisitor().analyze(source, context, "branched_alias_safe.py")
+
+    assert findings == []
+
+
 def test_assignment_to_local_name_shadows_module_taint_within_function() -> None:
     source = """\
 api_key = "SyntheticSecretShadowing123"
