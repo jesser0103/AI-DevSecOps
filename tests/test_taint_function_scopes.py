@@ -114,14 +114,7 @@ dispatch(api_key)
     assert findings == []
 
 
-@pytest.mark.xfail(
-    reason=(
-        "Static alias resolution follows the last textual assignment across "
-        "branches rather than control-flow-sensitive paths."
-    ),
-    strict=True,
-)
-def test_branched_alias_reassignment_measures_static_last_assignment_limitation() -> None:
+def test_branched_alias_reassignment_detects_sink_on_any_branch() -> None:
     source = """\
 def emit_value(value):
     print(value)

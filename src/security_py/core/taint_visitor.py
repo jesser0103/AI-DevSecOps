@@ -24,10 +24,19 @@ from ..types.violations import (
 __all__ = [
     "DataSink",
     "DataSource",
+    "SanitizerRule",
     "TaintRecord",
     "TaintVisitor",
     "TaintedData",
 ]
+
+
+@dataclass(frozen=True)
+class SanitizerRule:
+    """Explicit sanitizer specification and valid source/sink contexts."""
+
+    valid_sinks: frozenset[DataSinkType]
+    valid_sources: frozenset[DataSourceType]
 
 
 @dataclass
@@ -59,6 +68,7 @@ class TaintRecord:
     variable: str
     source: DataSource
     taint_path: list[str] = field(default_factory=list)
+    sanitized_for: frozenset[DataSinkType] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -83,18 +93,17 @@ class _UserClassSymbol:
 
 
 _CallableSymbol = _ExternalSymbol | _UserFunctionSymbol | _UserClassSymbol
-_ScopeEvent = tuple[str, str, _CallableSymbol] | tuple[str, str, tuple[str, ...] | None]
 
 
 @dataclass(frozen=True)
 class _AnalysisContext:
-    """Static module-wide symbol, definition, and scope tables."""
+    """Static module-wide definition tables and live lexical enclosing states."""
 
     functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef]
     classes: dict[str, ast.ClassDef]
-    bindings: dict[str, dict[str, _CallableSymbol | None]]
     local_names: dict[str, set[str]]
     rebound_names: dict[str, set[str]]
+    enclosing_states: dict[str, "_ScopeState"]
 
 
 @dataclass
@@ -109,16 +118,23 @@ class _ExprValue:
 
 @dataclass
 class _ScopeState:
-    """Mutable taint and class-instance state within an execution scope."""
+    """Mutable taint, class-instance, and callable-alias state within a scope."""
 
     taints: dict[str, list[TaintRecord]] = field(default_factory=dict)
     classes: dict[str, str] = field(default_factory=dict)
+    aliases: dict[str, frozenset[_CallableSymbol]] = field(default_factory=dict)
 
     def copy(self) -> "_ScopeState":
         return _ScopeState(
             taints={key: list(records) for key, records in self.taints.items()},
             classes=dict(self.classes),
+            aliases=dict(self.aliases),
         )
+
+    def replace_with(self, other: "_ScopeState") -> None:
+        self.taints = {key: list(records) for key, records in other.taints.items()}
+        self.classes = dict(other.classes)
+        self.aliases = dict(other.aliases)
 
     def clear_path(self, path: str) -> None:
         prefix = f"{path}."
@@ -126,6 +142,8 @@ class _ScopeState:
             del self.taints[key]
         for key in [k for k in self.classes if k == path or k.startswith(prefix)]:
             del self.classes[key]
+        if "." not in path:
+            self.aliases.pop(path, None)
 
     def read_path(self, path: str) -> _ExprValue:
         prefix = f"{path}."
@@ -186,42 +204,65 @@ class _ScopeState:
                         if record.taint_path and record.taint_path[-1] == full_attr
                         else [*record.taint_path, f"→ {full_attr}"]
                     ),
+                    sanitized_for=record.sanitized_for,
                 )
                 for record in sub_taints
             ]
         for sub_attr, sub_cls in updated.attr_classes.items():
             self.classes[f"{path}.{sub_attr}"] = sub_cls
 
-    def merge_branches(self, body_state: "_ScopeState", else_state: "_ScopeState") -> None:
-        for key in self.taints.keys() | body_state.taints.keys() | else_state.taints.keys():
-            merged = TaintVisitor._unique_taints(
-                [
-                    *body_state.taints.get(key, []),
-                    *else_state.taints.get(key, []),
-                ]
+    @staticmethod
+    def merge_all(states: Sequence["_ScopeState"]) -> "_ScopeState":
+        if not states:
+            return _ScopeState()
+        if len(states) == 1:
+            return states[0].copy()
+
+        merged_taints: dict[str, list[TaintRecord]] = {}
+        for key in {k for state in states for k in state.taints}:
+            records = TaintVisitor._unique_taints(
+                [record for state in states for record in state.taints.get(key, [])]
             )
-            if merged:
-                self.taints[key] = merged
-            else:
-                self.taints.pop(key, None)
+            if records:
+                merged_taints[key] = records
 
         merged_classes: dict[str, str] = {}
-        for key in body_state.classes.keys() | else_state.classes.keys():
-            body_cls = body_state.classes.get(key)
-            else_cls = else_state.classes.get(key)
-            if body_cls is not None and else_cls in (None, body_cls):
-                merged_classes[key] = body_cls
-            elif else_cls is not None and body_cls is None:
-                merged_classes[key] = else_cls
-        self.classes = merged_classes
+        for key in {k for state in states for k in state.classes}:
+            candidates = {state.classes[key] for state in states if key in state.classes}
+            if len(candidates) == 1:
+                merged_classes[key] = next(iter(candidates))
+
+        merged_aliases: dict[str, frozenset[_CallableSymbol]] = {}
+        for key in {k for state in states for k in state.aliases}:
+            combined: set[_CallableSymbol] = set()
+            for state in states:
+                combined.update(state.aliases.get(key, frozenset()))
+            merged_aliases[key] = frozenset(combined)
+
+        return _ScopeState(
+            taints=merged_taints,
+            classes=merged_classes,
+            aliases=merged_aliases,
+        )
 
 
 class TaintVisitor(ast.NodeVisitor):
     """
-    AST visitor that performs taint analysis on Python source code.
+    AST visitor that performs static taint analysis on Python source code.
 
     Tracks data flow from sensitive sources (input, os.environ, hardcoded secrets)
-    to dangerous sinks (print, subprocess, external APIs).
+    to dangerous sinks (print, subprocess, external APIs), with lexical scope isolation,
+    single-file import and callable alias resolution, object-attribute tracking,
+    context-checked sanitizers, and conservative branch/early-return/loop/exception
+    control flow.
+
+    Known static limitations:
+    - Loop condition satisfiability (`while False:`) and `break`/`continue` exits are
+      not pruned; loops are modeled conservatively as zero-or-more iterations.
+    - Exception handlers treat every statement inside `try` as potentially raising to
+      any `except` clause without filtering by exception type.
+    - Cross-file user-defined modules, dynamic dispatch, and arbitrary decorators are
+      not modeled.
 
     Example usage:
         visitor = TaintVisitor()
@@ -258,6 +299,66 @@ class TaintVisitor(ast.NodeVisitor):
         ("requests", "post"): DataSinkType.EXTERNAL_API,
         ("httpx", "get"): DataSinkType.EXTERNAL_API,
         ("httpx", "post"): DataSinkType.EXTERNAL_API,
+    }
+
+    _NON_SECRET_SOURCES: ClassVar[frozenset[DataSourceType]] = frozenset(
+        {
+            DataSourceType.USER_INPUT,
+            DataSourceType.FILE,
+        }
+    )
+
+    _ALL_TAINT_SOURCES: ClassVar[frozenset[DataSourceType]] = frozenset(DataSourceType)
+
+    _HASH_SAFE_SINKS: ClassVar[frozenset[DataSinkType]] = frozenset(
+        {
+            DataSinkType.CONSOLE,
+            DataSinkType.LOG_FILE,
+            DataSinkType.EXTERNAL_API,
+            DataSinkType.SUBPROCESS,
+            DataSinkType.API_RESPONSE,
+        }
+    )
+
+    STRONG_HASH_ALGORITHMS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "sha256",
+            "sha384",
+            "sha512",
+            "blake2b",
+            "blake2s",
+        }
+    )
+
+    _STRONG_HASH_RULE: ClassVar[SanitizerRule] = SanitizerRule(
+        valid_sinks=_HASH_SAFE_SINKS,
+        valid_sources=_ALL_TAINT_SOURCES,
+    )
+
+    # Explicit list of recognized sanitizers and the contexts where each is valid
+    SANITIZER_RULES: ClassVar[dict[tuple[str, ...], SanitizerRule]] = {
+        ("shlex", "quote"): SanitizerRule(
+            valid_sinks=frozenset({DataSinkType.SUBPROCESS}),
+            valid_sources=_NON_SECRET_SOURCES,
+        ),
+        ("urllib", "parse", "quote"): SanitizerRule(
+            valid_sinks=frozenset({DataSinkType.EXTERNAL_API}),
+            valid_sources=_NON_SECRET_SOURCES,
+        ),
+        ("urllib", "parse", "quote_plus"): SanitizerRule(
+            valid_sinks=frozenset({DataSinkType.EXTERNAL_API}),
+            valid_sources=_NON_SECRET_SOURCES,
+        ),
+        ("html", "escape"): SanitizerRule(
+            valid_sinks=frozenset({DataSinkType.API_RESPONSE}),
+            valid_sources=_NON_SECRET_SOURCES,
+        ),
+        ("hashlib", "sha256"): _STRONG_HASH_RULE,
+        ("hashlib", "sha384"): _STRONG_HASH_RULE,
+        ("hashlib", "sha512"): _STRONG_HASH_RULE,
+        ("hashlib", "blake2b"): _STRONG_HASH_RULE,
+        ("hashlib", "blake2s"): _STRONG_HASH_RULE,
+        ("hashlib", "scrypt"): _STRONG_HASH_RULE,
     }
 
     # Patterns that suggest hardcoded secrets
@@ -512,18 +613,18 @@ class TaintVisitor(ast.NodeVisitor):
         functions, classes = self._collect_definitions(tree)
         local_names = self._scope_local_names(functions)
         rebound_names = self._scope_rebound_names(functions)
-        bindings = self._symbol_bindings(tree, functions, classes, local_names)
+        module_state = _ScopeState()
         analysis = _AnalysisContext(
             functions=functions,
             classes=classes,
-            bindings=bindings,
             local_names=local_names,
             rebound_names=rebound_names,
+            enclosing_states={"": module_state},
         )
         reported_flows: set[tuple[int, int, str, DataSinkType]] = set()
-        _, violations = self._analyze_statements(
+        _, violations, _ = self._analyze_statements(
             tree.body,
-            _ScopeState(),
+            module_state,
             "",
             analysis,
             (),
@@ -584,142 +685,6 @@ class TaintVisitor(ast.NodeVisitor):
             rebound[name] = names
         return rebound
 
-    def _symbol_bindings(
-        self,
-        tree: ast.Module,
-        functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
-        classes: dict[str, ast.ClassDef],
-        local_names: dict[str, set[str]],
-    ) -> dict[str, dict[str, _CallableSymbol | None]]:
-        """Resolve imported modules, callables, functions, classes, and aliases per scope."""
-        scopes: dict[str, Sequence[ast.stmt]] = {"": tree.body}
-        scopes.update({name: function.body for name, function in functions.items()})
-        events_by_scope = {
-            scope: self._collect_scope_events(scope, statements)
-            for scope, statements in scopes.items()
-        }
-
-        bindings: dict[str, dict[str, _CallableSymbol | None]] = {scope: {} for scope in scopes}
-        for _ in range(len(scopes) + 2):
-            changed = False
-            for scope, events in events_by_scope.items():
-                current: dict[str, _CallableSymbol | None] = {}
-                for kind, name, payload in events:
-                    if kind == "symbol":
-                        assert isinstance(
-                            payload,
-                            (_ExternalSymbol, _UserFunctionSymbol, _UserClassSymbol),
-                        )
-                        current[name] = payload
-                    else:
-                        assert payload is None or isinstance(payload, tuple)
-                        if payload is None:
-                            current[name] = None
-                        else:
-                            current[name] = self._resolve_assignment_rhs(
-                                payload,
-                                scope,
-                                current,
-                                bindings,
-                                functions,
-                                classes,
-                                local_names,
-                            )
-                if bindings[scope] != current:
-                    bindings[scope] = current
-                    changed = True
-            if not changed:
-                break
-
-        return bindings
-
-    def _collect_scope_events(
-        self,
-        scope: str,
-        statements: Sequence[ast.stmt],
-    ) -> list[_ScopeEvent]:
-        """Collect ordered import, definition, and alias assignment events in a scope."""
-        events: list[_ScopeEvent] = []
-        for node in self._iter_scope_nodes(statements):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.asname:
-                        local_name = alias.asname
-                        parts = tuple(alias.name.split("."))
-                    else:
-                        local_name = alias.name.split(".")[0]
-                        parts = (local_name,)
-                    events.append(("symbol", local_name, _ExternalSymbol(parts)))
-            elif isinstance(node, ast.ImportFrom):
-                if node.level != 0 or node.module is None:
-                    continue
-                module_parts = tuple(node.module.split("."))
-                for alias in node.names:
-                    if alias.name == "*":
-                        continue
-                    local_name = alias.asname or alias.name
-                    events.append(
-                        ("symbol", local_name, _ExternalSymbol((*module_parts, alias.name)))
-                    )
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                qualified = f"{scope}.{node.name}" if scope else node.name
-                events.append(("symbol", node.name, _UserFunctionSymbol(qualified)))
-            elif isinstance(node, ast.ClassDef):
-                qualified = f"{scope}.{node.name}" if scope else node.name
-                events.append(("symbol", node.name, _UserClassSymbol(qualified)))
-            elif isinstance(node, ast.Assign):
-                rhs_parts = self._dotted_name_parts(node.value)
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        events.append(("assign", target.id, rhs_parts))
-            elif (
-                isinstance(node, ast.AnnAssign)
-                and node.value is not None
-                and isinstance(node.target, ast.Name)
-            ):
-                rhs_parts = self._dotted_name_parts(node.value)
-                events.append(("assign", node.target.id, rhs_parts))
-        return events
-
-    def _resolve_assignment_rhs(
-        self,
-        parts: tuple[str, ...],
-        scope: str,
-        current_scope_bindings: dict[str, _CallableSymbol | None],
-        all_bindings: dict[str, dict[str, _CallableSymbol | None]],
-        functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
-        classes: dict[str, ast.ClassDef],
-        local_names: dict[str, set[str]],
-    ) -> _CallableSymbol | None:
-        """Resolve an alias RHS expression during scope binding computation."""
-        base_name = parts[0]
-        if base_name in current_scope_bindings:
-            base = current_scope_bindings[base_name]
-            return self._apply_member_parts(base, parts[1:])
-
-        candidate = f"{scope}.{base_name}" if scope else base_name
-        if len(parts) == 1:
-            if candidate in functions:
-                return _UserFunctionSymbol(candidate)
-            if candidate in classes:
-                return _UserClassSymbol(candidate)
-
-        if base_name in local_names.get(scope, set()):
-            return None
-
-        parent_scope = self._enclosing_scope(scope, classes)
-        if parent_scope is None:
-            return self._fallback_external_symbol(parts)
-
-        return self._resolve_symbol_in_scope(
-            parts,
-            parent_scope,
-            all_bindings,
-            functions,
-            classes,
-            local_names,
-        )
-
     @staticmethod
     def _enclosing_scope(scope: str, classes: dict[str, ast.ClassDef]) -> str | None:
         """Return the enclosing lexical scope, skipping class bodies per Python scoping."""
@@ -731,56 +696,58 @@ class TaintVisitor(ast.NodeVisitor):
             parts.pop()
         return ".".join(parts)
 
-    def _resolve_symbol_in_scope(
+    def _resolve_symbol_in_state(
         self,
         parts: tuple[str, ...],
+        state: _ScopeState,
         scope: str,
-        bindings: dict[str, dict[str, _CallableSymbol | None]],
-        functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
-        classes: dict[str, ast.ClassDef],
-        local_names: dict[str, set[str]],
-    ) -> _CallableSymbol | None:
-        """Resolve a symbol or dotted module attribute within its lexical scope."""
+        analysis: _AnalysisContext,
+    ) -> frozenset[_CallableSymbol]:
+        """Resolve a symbol or dotted module attribute flow-sensitively across lexical scopes."""
         base_name = parts[0]
         current_scope: str | None = scope
         while current_scope is not None:
-            scope_map = bindings.get(current_scope, {})
-            if base_name in scope_map:
-                return self._apply_member_parts(scope_map[base_name], parts[1:])
+            cur_state = (
+                state if current_scope == scope else analysis.enclosing_states.get(current_scope)
+            )
+            if cur_state is not None and base_name in cur_state.aliases:
+                return self._apply_member_parts(cur_state.aliases[base_name], parts[1:])
             candidate = f"{current_scope}.{base_name}" if current_scope else base_name
             if len(parts) == 1:
-                if candidate in functions:
-                    return _UserFunctionSymbol(candidate)
-                if candidate in classes:
-                    return _UserClassSymbol(candidate)
-            if base_name in local_names.get(current_scope, set()):
-                return None
-            current_scope = self._enclosing_scope(current_scope, classes)
+                if candidate in analysis.functions:
+                    return frozenset({_UserFunctionSymbol(candidate)})
+                if candidate in analysis.classes:
+                    return frozenset({_UserClassSymbol(candidate)})
+            if base_name in analysis.local_names.get(current_scope, set()):
+                return frozenset()
+            current_scope = self._enclosing_scope(current_scope, analysis.classes)
 
-        return self._fallback_external_symbol(parts)
+        return self._fallback_external_symbols(parts)
 
     @staticmethod
     def _apply_member_parts(
-        base: _CallableSymbol | None,
+        bases: frozenset[_CallableSymbol],
         member_parts: tuple[str, ...],
-    ) -> _CallableSymbol | None:
-        if base is None:
-            return None
+    ) -> frozenset[_CallableSymbol]:
+        if not bases:
+            return frozenset()
         if not member_parts:
-            return base
-        if isinstance(base, _ExternalSymbol):
-            return _ExternalSymbol((*base.parts, *member_parts))
-        return None
+            return bases
+        return frozenset(
+            _ExternalSymbol((*base.parts, *member_parts))
+            for base in bases
+            if isinstance(base, _ExternalSymbol)
+        )
 
-    def _fallback_external_symbol(self, parts: tuple[str, ...]) -> _ExternalSymbol | None:
+    def _fallback_external_symbols(self, parts: tuple[str, ...]) -> frozenset[_CallableSymbol]:
         """Resolve unshadowed builtins and dotted external references."""
         if len(parts) == 1 and parts[0] in (
             self.SOURCE_FUNCTIONS.keys() | self.SINK_FUNCTIONS.keys()
         ):
-            return _ExternalSymbol(("builtins", parts[0]))
+            return frozenset({_ExternalSymbol(("builtins", parts[0]))})
         if len(parts) >= 2:
-            return _ExternalSymbol(parts)
-        return None
+            return frozenset({_ExternalSymbol(parts)})
+        return frozenset()
 
     @staticmethod
     def _dotted_name_parts(node: ast.AST) -> tuple[str, ...] | None:
@@ -848,7 +815,7 @@ class TaintVisitor(ast.NodeVisitor):
             return _ExprValue(), []
 
         if isinstance(expression, ast.Subscript):
-            env_source = self._source_from_subscript(expression, scope, analysis)
+            env_source = self._source_from_subscript(expression, state, scope, analysis)
             if env_source is not None:
                 return (
                     _ExprValue(
@@ -907,7 +874,58 @@ class TaintVisitor(ast.NodeVisitor):
         call_stack: tuple[str, ...],
         reported_flows: set[tuple[int, int, str, DataSinkType]],
     ) -> tuple[_ExprValue, list[SemanticViolation]]:
-        target = self._resolve_call_symbol(expression.func, scope, analysis)
+        targets = self._resolve_call_symbols(expression.func, state, scope, analysis)
+        if len(targets) == 1:
+            return self._evaluate_call_target(
+                next(iter(targets)),
+                expression,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+
+        if len(targets) > 1:
+            values: list[_ExprValue] = []
+            findings: list[SemanticViolation] = []
+            branch_states: list[_ScopeState] = []
+            for target in sorted(targets, key=repr):
+                branch_state = state.copy()
+                value, target_findings = self._evaluate_call_target(
+                    target,
+                    expression,
+                    branch_state,
+                    scope,
+                    analysis,
+                    call_stack,
+                    reported_flows,
+                )
+                values.append(value)
+                findings.extend(target_findings)
+                branch_states.append(branch_state)
+            state.replace_with(_ScopeState.merge_all(branch_states))
+            return self._merge_expr_values(values), findings
+
+        return self._evaluate_fallback_call(
+            expression,
+            state,
+            scope,
+            analysis,
+            call_stack,
+            reported_flows,
+        )
+
+    def _evaluate_call_target(
+        self,
+        target: _CallableSymbol,
+        expression: ast.Call,
+        state: _ScopeState,
+        scope: str,
+        analysis: _AnalysisContext,
+        call_stack: tuple[str, ...],
+        reported_flows: set[tuple[int, int, str, DataSinkType]],
+    ) -> tuple[_ExprValue, list[SemanticViolation]]:
         if isinstance(target, _ExternalSymbol):
             sink = self._sink_from_symbol(target, expression)
             if sink is not None:
@@ -963,6 +981,25 @@ class TaintVisitor(ast.NodeVisitor):
                     reported_flows,
                 )
 
+            sanitizer_rule = self._sanitizer_rule_for_call(
+                target,
+                expression,
+                state,
+                scope,
+                analysis,
+            )
+            if sanitizer_rule is not None:
+                return self._evaluate_sanitizer_call(
+                    target,
+                    sanitizer_rule,
+                    expression,
+                    state,
+                    scope,
+                    analysis,
+                    call_stack,
+                    reported_flows,
+                )
+
         if isinstance(target, _UserFunctionSymbol):
             return self._invoke_user_function(
                 target.qualified_name,
@@ -984,6 +1021,25 @@ class TaintVisitor(ast.NodeVisitor):
                 call_stack,
                 reported_flows,
             )
+
+        return self._evaluate_fallback_call(
+            expression,
+            state,
+            scope,
+            analysis,
+            call_stack,
+            reported_flows,
+        )
+
+    def _evaluate_fallback_call(
+        self,
+        expression: ast.Call,
+        state: _ScopeState,
+        scope: str,
+        analysis: _AnalysisContext,
+        call_stack: tuple[str, ...],
+        reported_flows: set[tuple[int, int, str, DataSinkType]],
+    ) -> tuple[_ExprValue, list[SemanticViolation]]:
 
         if isinstance(expression.func, ast.Attribute):
             receiver_value, receiver_findings = self._evaluate_expression(
@@ -1084,6 +1140,124 @@ class TaintVisitor(ast.NodeVisitor):
                 attr_classes[f"{keyword.arg}.{sub_attr}"] = sub_cls
 
         return _ExprValue(attrs=attrs, attr_classes=attr_classes), findings
+
+    def _sanitizer_rule_for_call(
+        self,
+        target: _ExternalSymbol,
+        expression: ast.Call,
+        state: _ScopeState,
+        scope: str,
+        analysis: _AnalysisContext,
+    ) -> SanitizerRule | None:
+        """Return the valid sanitizer rule for a recognized sanitizer call, if applicable."""
+        if target.parts in self.SANITIZER_RULES:
+            return self.SANITIZER_RULES[target.parts]
+
+        if target.parts == ("hashlib", "pbkdf2_hmac"):
+            alg_node = self._call_argument(expression, position=0, keyword_name="hash_name")
+            if self._is_strong_hash_algorithm(
+                alg_node,
+                state,
+                scope,
+                analysis,
+                allow_callable=False,
+            ):
+                return self._STRONG_HASH_RULE
+            return None
+
+        if target.parts in {("hmac", "new"), ("hmac", "HMAC"), ("hmac", "digest")}:
+            keyword_name = "digest" if target.parts == ("hmac", "digest") else "digestmod"
+            alg_node = self._call_argument(expression, position=2, keyword_name=keyword_name)
+            if self._is_strong_hash_algorithm(
+                alg_node,
+                state,
+                scope,
+                analysis,
+                allow_callable=True,
+            ):
+                return self._STRONG_HASH_RULE
+            return None
+
+        return None
+
+    @staticmethod
+    def _call_argument(
+        expression: ast.Call,
+        *,
+        position: int,
+        keyword_name: str,
+    ) -> ast.AST | None:
+        if len(expression.args) > position and not any(
+            isinstance(arg, ast.Starred) for arg in expression.args[: position + 1]
+        ):
+            return expression.args[position]
+        for keyword in expression.keywords:
+            if keyword.arg == keyword_name:
+                return keyword.value
+        return None
+
+    def _is_strong_hash_algorithm(
+        self,
+        node: ast.AST | None,
+        state: _ScopeState,
+        scope: str,
+        analysis: _AnalysisContext,
+        *,
+        allow_callable: bool,
+    ) -> bool:
+        if node is None:
+            return False
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value.lower() in self.STRONG_HASH_ALGORITHMS
+        if allow_callable:
+            symbols = self._resolve_call_symbols(node, state, scope, analysis)
+            return bool(symbols) and all(
+                isinstance(symbol, _ExternalSymbol)
+                and len(symbol.parts) == 2
+                and symbol.parts[0] == "hashlib"
+                and symbol.parts[1] in self.STRONG_HASH_ALGORITHMS
+                for symbol in symbols
+            )
+        return False
+
+    def _evaluate_sanitizer_call(
+        self,
+        target: _ExternalSymbol,
+        rule: SanitizerRule,
+        expression: ast.Call,
+        state: _ScopeState,
+        scope: str,
+        analysis: _AnalysisContext,
+        call_stack: tuple[str, ...],
+        reported_flows: set[tuple[int, int, str, DataSinkType]],
+    ) -> tuple[_ExprValue, list[SemanticViolation]]:
+        records: list[TaintRecord] = []
+        findings: list[SemanticViolation] = []
+        for argument in (*expression.args, *(kw.value for kw in expression.keywords)):
+            argument_value, argument_findings = self._evaluate_expression(
+                argument,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            records.extend(argument_value.direct)
+            findings.extend(argument_findings)
+
+        sanitizer_label = f"✓ sanitized:{'.'.join(target.parts)}"
+        transformed = [
+            TaintRecord(
+                variable=record.variable,
+                source=record.source,
+                taint_path=[*record.taint_path, sanitizer_label],
+                sanitized_for=record.sanitized_for | rule.valid_sinks,
+            )
+            if record.source.source_type in rule.valid_sources
+            else record
+            for record in records
+        ]
+        return _ExprValue(direct=self._unique_taints(transformed)), findings
 
     def _evaluate_comprehension(
         self,
@@ -1342,23 +1516,17 @@ class TaintVisitor(ast.NodeVisitor):
                 final_callee_state.read_path(param_name),
             )
 
-    def _resolve_call_symbol(
+    def _resolve_call_symbols(
         self,
         func_node: ast.AST,
+        state: _ScopeState,
         scope: str,
         analysis: _AnalysisContext,
-    ) -> _CallableSymbol | None:
+    ) -> frozenset[_CallableSymbol]:
         parts = self._dotted_name_parts(func_node)
         if parts is None:
-            return None
-        return self._resolve_symbol_in_scope(
-            parts,
-            scope,
-            analysis.bindings,
-            analysis.functions,
-            analysis.classes,
-            analysis.local_names,
-        )
+            return frozenset()
+        return self._resolve_symbol_in_state(parts, state, scope, analysis)
 
     def _sink_from_symbol(self, symbol: _ExternalSymbol, node: ast.Call) -> DataSink | None:
         """Build a sink record when an external symbol resolves to a recognized sink."""
@@ -1427,6 +1595,7 @@ class TaintVisitor(ast.NodeVisitor):
     def _source_from_subscript(
         self,
         node: ast.Subscript,
+        state: _ScopeState,
         scope: str,
         analysis: _AnalysisContext,
     ) -> DataSource | None:
@@ -1434,15 +1603,8 @@ class TaintVisitor(ast.NodeVisitor):
         parts = self._dotted_name_parts(node.value)
         if parts is None:
             return None
-        symbol = self._resolve_symbol_in_scope(
-            parts,
-            scope,
-            analysis.bindings,
-            analysis.functions,
-            analysis.classes,
-            analysis.local_names,
-        )
-        if isinstance(symbol, _ExternalSymbol) and symbol.parts == ("os", "environ"):
+        symbols = self._resolve_symbol_in_state(parts, state, scope, analysis)
+        if any(isinstance(s, _ExternalSymbol) and s.parts == ("os", "environ") for s in symbols):
             key_name = str(node.slice.value) if isinstance(node.slice, ast.Constant) else ""
             return DataSource(
                 source_type=DataSourceType.ENVIRONMENT,
@@ -1466,7 +1628,9 @@ class TaintVisitor(ast.NodeVisitor):
             return _ExprValue(), [], caller_state.copy()
 
         function = analysis.functions[function_name]
-        state = caller_state.copy()
+        parent_scope = self._enclosing_scope(function_name, analysis.classes) or ""
+        parent_state = analysis.enclosing_states.get(parent_scope, caller_state)
+        state = parent_state.copy()
         for name in analysis.local_names.get(function_name, set()):
             state.clear_path(name)
         parameters = (
@@ -1480,7 +1644,7 @@ class TaintVisitor(ast.NodeVisitor):
                 parameter_values.get(parameter.arg, _ExprValue()),
             )
 
-        returned, violations = self._analyze_statements(
+        returned, violations, _ = self._analyze_statements(
             function.body,
             state,
             function_name,
@@ -1488,7 +1652,7 @@ class TaintVisitor(ast.NodeVisitor):
             call_stack,
             reported_flows,
         )
-        return returned, violations, state
+        return self._merge_expr_values(returned), violations, state
 
     def _function_local_names(
         self,
@@ -1546,102 +1710,479 @@ class TaintVisitor(ast.NodeVisitor):
         analysis: _AnalysisContext,
         call_stack: tuple[str, ...],
         reported_flows: set[tuple[int, int, str, DataSinkType]],
-    ) -> tuple[_ExprValue, list[SemanticViolation]]:
+    ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
+        """Analyze statements sequentially, returning return values, findings, and termination."""
         returned_values: list[_ExprValue] = []
         violations: list[SemanticViolation] = []
+        previous_scope_state = analysis.enclosing_states.get(scope)
+        analysis.enclosing_states[scope] = state
+        try:
+            for statement in statements:
+                step_returns, step_findings, terminated = self._analyze_statement(
+                    statement,
+                    state,
+                    scope,
+                    analysis,
+                    call_stack,
+                    reported_flows,
+                )
+                returned_values.extend(step_returns)
+                violations.extend(step_findings)
+                if terminated:
+                    return returned_values, violations, True
+        finally:
+            if previous_scope_state is None:
+                analysis.enclosing_states.pop(scope, None)
+            else:
+                analysis.enclosing_states[scope] = previous_scope_state
 
-        for statement in statements:
-            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
-            if isinstance(statement, ast.Assign):
-                value, findings = self._evaluate_expression(
-                    statement.value,
-                    state,
-                    scope,
-                    analysis,
-                    call_stack,
-                    reported_flows,
-                )
-                violations.extend(findings)
-                for target in statement.targets:
-                    target_parts = self._dotted_name_parts(target)
-                    if target_parts is None:
+        return returned_values, violations, False
+
+    def _analyze_statement(
+        self,
+        statement: ast.stmt,
+        state: _ScopeState,
+        scope: str,
+        analysis: _AnalysisContext,
+        call_stack: tuple[str, ...],
+        reported_flows: set[tuple[int, int, str, DataSinkType]],
+    ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                if alias.asname:
+                    local_name = alias.asname
+                    parts = tuple(alias.name.split("."))
+                else:
+                    local_name = alias.name.split(".")[0]
+                    parts = (local_name,)
+                state.aliases[local_name] = frozenset({_ExternalSymbol(parts)})
+            return [], [], False
+
+        if isinstance(statement, ast.ImportFrom):
+            if statement.level == 0 and statement.module is not None:
+                module_parts = tuple(statement.module.split("."))
+                for alias in statement.names:
+                    if alias.name == "*":
                         continue
-                    target_path = ".".join(target_parts)
-                    source = self._taint_sources_by_assignment.get((statement.lineno, target_path))
-                    state.assign_path(target_path, value, source_override=source)
-            elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-                value, findings = self._evaluate_expression(
-                    statement.value,
+                    local_name = alias.asname or alias.name
+                    state.aliases[local_name] = frozenset(
+                        {_ExternalSymbol((*module_parts, alias.name))}
+                    )
+            return [], [], False
+
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            qualified = f"{scope}.{statement.name}" if scope else statement.name
+            state.aliases[statement.name] = frozenset({_UserFunctionSymbol(qualified)})
+            return [], [], False
+
+        if isinstance(statement, ast.ClassDef):
+            qualified = f"{scope}.{statement.name}" if scope else statement.name
+            state.aliases[statement.name] = frozenset({_UserClassSymbol(qualified)})
+            return [], [], False
+
+        if isinstance(statement, ast.Assign):
+            value, findings = self._evaluate_expression(
+                statement.value,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            rhs_symbols = self._resolve_call_symbols(statement.value, state, scope, analysis)
+            for target in statement.targets:
+                self._assign_ast_target(
                     state,
-                    scope,
-                    analysis,
-                    call_stack,
-                    reported_flows,
+                    target,
+                    value,
+                    statement.lineno,
+                    rhs_symbols=rhs_symbols,
                 )
-                violations.extend(findings)
-                target_parts = self._dotted_name_parts(statement.target)
-                if target_parts is not None:
-                    target_path = ".".join(target_parts)
-                    source = self._taint_sources_by_assignment.get((statement.lineno, target_path))
-                    state.assign_path(target_path, value, source_override=source)
-            elif isinstance(statement, ast.Expr):
-                _, findings = self._evaluate_expression(
-                    statement.value,
-                    state,
-                    scope,
-                    analysis,
-                    call_stack,
-                    reported_flows,
-                )
-                violations.extend(findings)
-            elif isinstance(statement, ast.Return):
-                if statement.value is not None:
-                    returned, findings = self._evaluate_expression(
-                        statement.value,
+            return [], findings, False
+
+        if isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            value, findings = self._evaluate_expression(
+                statement.value,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            rhs_symbols = self._resolve_call_symbols(statement.value, state, scope, analysis)
+            self._assign_ast_target(
+                state,
+                statement.target,
+                value,
+                statement.lineno,
+                rhs_symbols=rhs_symbols,
+            )
+            return [], findings, False
+
+        if isinstance(statement, ast.Expr):
+            _, findings = self._evaluate_expression(
+                statement.value,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            return [], findings, False
+
+        if isinstance(statement, ast.Return):
+            if statement.value is None:
+                return [], [], True
+            returned, findings = self._evaluate_expression(
+                statement.value,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            return [returned], findings, True
+
+        if isinstance(statement, ast.Raise):
+            raise_findings: list[SemanticViolation] = []
+            for expr in (statement.exc, statement.cause):
+                if expr is not None:
+                    _, expr_findings = self._evaluate_expression(
+                        expr,
                         state,
                         scope,
                         analysis,
                         call_stack,
                         reported_flows,
                     )
-                    returned_values.append(returned)
-                    violations.extend(findings)
-                return self._merge_expr_values(returned_values), violations
-            elif isinstance(statement, ast.If):
+                    raise_findings.extend(expr_findings)
+            return [], raise_findings, True
+
+        if isinstance(statement, ast.If):
+            return self._analyze_if_statement(
+                statement,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+
+        if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+            return self._analyze_loop_statement(
+                statement,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
+            return self._analyze_with_statement(
+                statement,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+
+        if isinstance(statement, (ast.Try, ast.TryStar)):
+            return self._analyze_try_statement(
+                statement,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+
+        return [], [], False
+
+    def _assign_ast_target(
+        self,
+        state: _ScopeState,
+        target: ast.AST,
+        value: _ExprValue,
+        lineno: int,
+        *,
+        rhs_symbols: frozenset[_CallableSymbol] = frozenset(),
+    ) -> None:
+        target_parts = self._dotted_name_parts(target)
+        if target_parts is not None:
+            target_path = ".".join(target_parts)
+            source = self._taint_sources_by_assignment.get((lineno, target_path))
+            state.assign_path(target_path, value, source_override=source)
+            if isinstance(target, ast.Name):
+                state.aliases[target.id] = rhs_symbols
+            return
+
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for target_name in self._extract_names(target):
+                state.assign_path(target_name, _ExprValue(direct=value.direct))
+                state.aliases[target_name] = frozenset()
+
+    def _analyze_if_statement(
+        self,
+        statement: ast.If,
+        state: _ScopeState,
+        scope: str,
+        analysis: _AnalysisContext,
+        call_stack: tuple[str, ...],
+        reported_flows: set[tuple[int, int, str, DataSinkType]],
+    ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
+        _, test_findings = self._evaluate_expression(
+            statement.test,
+            state,
+            scope,
+            analysis,
+            call_stack,
+            reported_flows,
+        )
+        body_state = state.copy()
+        body_returns, body_findings, body_terminated = self._analyze_statements(
+            statement.body,
+            body_state,
+            scope,
+            analysis,
+            call_stack,
+            reported_flows,
+        )
+        else_state = state.copy()
+        else_returns, else_findings, else_terminated = self._analyze_statements(
+            statement.orelse,
+            else_state,
+            scope,
+            analysis,
+            call_stack,
+            reported_flows,
+        )
+        returns = [*body_returns, *else_returns]
+        violations = [*test_findings, *body_findings, *else_findings]
+
+        if body_terminated and else_terminated:
+            return returns, violations, True
+        if body_terminated:
+            state.replace_with(else_state)
+        elif else_terminated:
+            state.replace_with(body_state)
+        else:
+            state.replace_with(_ScopeState.merge_all([body_state, else_state]))
+        return returns, violations, False
+
+    def _analyze_loop_statement(
+        self,
+        statement: ast.For | ast.AsyncFor | ast.While,
+        state: _ScopeState,
+        scope: str,
+        analysis: _AnalysisContext,
+        call_stack: tuple[str, ...],
+        reported_flows: set[tuple[int, int, str, DataSinkType]],
+    ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
+        """Conservatively analyze a for/while loop over zero or up to three bounded passes."""
+        violations: list[SemanticViolation] = []
+        iter_value = _ExprValue()
+        if isinstance(statement, (ast.For, ast.AsyncFor)):
+            iter_value, iter_findings = self._evaluate_expression(
+                statement.iter,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            violations.extend(iter_findings)
+
+        pre_loop = state.copy()
+        loop_state = state.copy()
+        returns: list[_ExprValue] = []
+        exit_states: list[_ScopeState] = [pre_loop]
+
+        for _ in range(3):
+            iteration_state = loop_state.copy()
+            if isinstance(statement, (ast.For, ast.AsyncFor)):
+                self._assign_ast_target(
+                    iteration_state,
+                    statement.target,
+                    iter_value,
+                    statement.lineno,
+                )
+            else:
                 _, test_findings = self._evaluate_expression(
                     statement.test,
-                    state,
+                    iteration_state,
                     scope,
                     analysis,
                     call_stack,
                     reported_flows,
                 )
                 violations.extend(test_findings)
-                body_state = state.copy()
-                body_returns, body_findings = self._analyze_statements(
-                    statement.body,
-                    body_state,
-                    scope,
-                    analysis,
-                    call_stack,
-                    reported_flows,
-                )
-                else_state = state.copy()
-                else_returns, else_findings = self._analyze_statements(
-                    statement.orelse,
-                    else_state,
-                    scope,
-                    analysis,
-                    call_stack,
-                    reported_flows,
-                )
-                returned_values.extend([body_returns, else_returns])
-                violations.extend(body_findings)
-                violations.extend(else_findings)
-                state.merge_branches(body_state, else_state)
 
-        return self._merge_expr_values(returned_values), violations
+            body_returns, body_findings, body_terminated = self._analyze_statements(
+                statement.body,
+                iteration_state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            returns.extend(body_returns)
+            violations.extend(body_findings)
+            if not body_terminated:
+                exit_states.append(iteration_state)
+            merged_loop = _ScopeState.merge_all([pre_loop, *exit_states])
+            if merged_loop == loop_state:
+                break
+            loop_state = merged_loop
+
+        if statement.orelse:
+            else_state = loop_state.copy()
+            else_returns, else_findings, else_terminated = self._analyze_statements(
+                statement.orelse,
+                else_state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            returns.extend(else_returns)
+            violations.extend(else_findings)
+            if not else_terminated:
+                loop_state = _ScopeState.merge_all([loop_state, else_state])
+
+        state.replace_with(loop_state)
+        return returns, violations, False
+
+    def _analyze_with_statement(
+        self,
+        statement: ast.With | ast.AsyncWith,
+        state: _ScopeState,
+        scope: str,
+        analysis: _AnalysisContext,
+        call_stack: tuple[str, ...],
+        reported_flows: set[tuple[int, int, str, DataSinkType]],
+    ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
+        violations: list[SemanticViolation] = []
+        for item in statement.items:
+            ctx_value, ctx_findings = self._evaluate_expression(
+                item.context_expr,
+                state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            violations.extend(ctx_findings)
+            if item.optional_vars is not None:
+                self._assign_ast_target(state, item.optional_vars, ctx_value, statement.lineno)
+
+        body_returns, body_findings, body_terminated = self._analyze_statements(
+            statement.body,
+            state,
+            scope,
+            analysis,
+            call_stack,
+            reported_flows,
+        )
+        violations.extend(body_findings)
+        return body_returns, violations, body_terminated
+
+    def _analyze_try_statement(
+        self,
+        statement: ast.Try | ast.TryStar,
+        state: _ScopeState,
+        scope: str,
+        analysis: _AnalysisContext,
+        call_stack: tuple[str, ...],
+        reported_flows: set[tuple[int, int, str, DataSinkType]],
+    ) -> tuple[list[_ExprValue], list[SemanticViolation], bool]:
+        try_state = state.copy()
+        except_snapshots: list[_ScopeState] = [state.copy()]
+        returns: list[_ExprValue] = []
+        violations: list[SemanticViolation] = []
+        try_terminated = False
+
+        for body_stmt in statement.body:
+            step_returns, step_findings, step_terminated = self._analyze_statements(
+                [body_stmt],
+                try_state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            returns.extend(step_returns)
+            violations.extend(step_findings)
+            except_snapshots.append(try_state.copy())
+            if step_terminated:
+                try_terminated = True
+                break
+
+        except_entry_state = _ScopeState.merge_all(except_snapshots)
+        surviving_states: list[_ScopeState] = []
+        terminated_states: list[_ScopeState] = [try_state]
+
+        if not try_terminated:
+            if statement.orelse:
+                else_returns, else_findings, else_terminated = self._analyze_statements(
+                    statement.orelse,
+                    try_state,
+                    scope,
+                    analysis,
+                    call_stack,
+                    reported_flows,
+                )
+                returns.extend(else_returns)
+                violations.extend(else_findings)
+                if not else_terminated:
+                    surviving_states.append(try_state)
+                else:
+                    terminated_states.append(try_state)
+            else:
+                surviving_states.append(try_state)
+
+        for handler in statement.handlers:
+            handler_state = except_entry_state.copy()
+            if handler.name is not None:
+                handler_state.clear_path(handler.name)
+            h_returns, h_findings, h_terminated = self._analyze_statements(
+                handler.body,
+                handler_state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            returns.extend(h_returns)
+            violations.extend(h_findings)
+            if not h_terminated:
+                surviving_states.append(handler_state)
+            else:
+                terminated_states.append(handler_state)
+
+        all_terminated = not surviving_states
+        if statement.finalbody:
+            finally_state = _ScopeState.merge_all(
+                surviving_states if surviving_states else terminated_states
+            )
+            f_returns, f_findings, f_terminated = self._analyze_statements(
+                statement.finalbody,
+                finally_state,
+                scope,
+                analysis,
+                call_stack,
+                reported_flows,
+            )
+            returns.extend(f_returns)
+            violations.extend(f_findings)
+            if not all_terminated and not f_terminated:
+                state.replace_with(finally_state)
+            return returns, violations, all_terminated or f_terminated
+
+        if not all_terminated:
+            state.replace_with(_ScopeState.merge_all(surviving_states))
+        return returns, violations, all_terminated
 
     @classmethod
     def _merge_expr_values(cls, values: Sequence[_ExprValue]) -> _ExprValue:
@@ -1673,10 +2214,18 @@ class TaintVisitor(ast.NodeVisitor):
 
     @staticmethod
     def _unique_taints(taints: list[TaintRecord]) -> list[TaintRecord]:
-        unique: dict[tuple[int, str, str], TaintRecord] = {}
+        unique: dict[
+            tuple[int, str, str, frozenset[DataSinkType]],
+            TaintRecord,
+        ] = {}
         for taint in taints:
             unique.setdefault(
-                (taint.source.line, taint.source.name, taint.variable),
+                (
+                    taint.source.line,
+                    taint.source.name,
+                    taint.variable,
+                    taint.sanitized_for,
+                ),
                 taint,
             )
         return list(unique.values())
@@ -1691,6 +2240,7 @@ class TaintVisitor(ast.NodeVisitor):
                 variable=target,
                 source=taint.source,
                 taint_path=[*taint.taint_path, f"→ {target}"],
+                sanitized_for=taint.sanitized_for,
             )
             for taint in taints
         ]
@@ -1703,6 +2253,8 @@ class TaintVisitor(ast.NodeVisitor):
     ) -> list[SemanticViolation]:
         violations: list[SemanticViolation] = []
         for taint in taints:
+            if sink.sink_type in taint.sanitized_for:
+                continue
             flow_key = (sink.line, taint.source.line, taint.variable, sink.sink_type)
             if flow_key in reported_flows:
                 continue
