@@ -147,7 +147,8 @@ AI-DevSecOps/
 │   └── policies/allow_list.json  # Shell command allow list
 ├── docs/
 │   ├── benchmark-results.md      # Phase 2 offline benchmark & limitations
-│   └── security-receipts.md      # Receipt schema & supply-chain verification
+│   ├── security-receipts.md      # Receipt schema & supply-chain verification
+│   └── threat-model.md           # Assets, trust boundaries & controls
 ├── tests/
 │   ├── fixtures/adversarial/v1/  # Synthetic 22-case corpus + benchmark.json
 │   ├── adversarial_suite.py      # 41 adversarial tests
@@ -476,8 +477,12 @@ distribution as workflow artifacts. Pushes to `main` and version tags also
 receive a CycloneDX SBOM, a digest-backed security receipt, and GitHub
 build/SBOM/receipt attestations; pull requests do not publish attestations. The
 receipt is verified against the built distributions and every report before
-attestation. See [docs/security-receipts.md](docs/security-receipts.md) for the
-schema, verification workflow, and `gh attestation verify` examples.
+attestation. Pushing a `v*` tag also creates a GitHub Release with the wheel,
+sdist, SARIF reports, SBOM, and receipt attached. See
+[docs/security-receipts.md](docs/security-receipts.md) for the schema,
+verification workflow, and `gh attestation verify` examples, and
+[docs/threat-model.md](docs/threat-model.md) for the trust boundaries and
+residual risks.
 
 The active `Protect main` ruleset requires pull requests and passing `quality`,
 `custom-scan`, `supply-chain`, and `build` checks before changes can be merged.

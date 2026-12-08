@@ -9,7 +9,8 @@ from it. It answers the Phase 3 question:
 
 The implementation lives in [`src/security_py/receipts/`](../src/security_py/receipts/).
 `scripts/create_security_receipt.py` remains a thin compatibility wrapper for
-existing CI integrations.
+existing CI integrations. See [threat-model.md](threat-model.md) for the trust
+boundaries and residual risks behind this evidence.
 
 ## Receipt schema (`schema_version` 1.0)
 
@@ -205,6 +206,33 @@ The `supply-chain` job also runs `pip-audit` against the locked runtime
 dependency graph and Trivy against the repository, secrets, licences, and
 configuration. `.github/dependabot.yml` opens grouped weekly PRs for `uv`
 dependencies and GitHub Actions.
+
+## Release assets
+
+Pushing a `v*` tag runs the same gate and then executes the `release` job,
+which creates (or updates) a GitHub Release with:
+
+- the wheel and source distribution;
+- `sbom.cdx.json`;
+- `security-receipt.json`;
+- the custom scanner SARIF report;
+- the Trivy SARIF report.
+
+Download and inspect the evidence with:
+
+```bash
+gh release download v1.0.0 --repo <owner>/<repository> --dir release-assets
+python -m security_py.receipts verify \
+  --receipt release-assets/security-receipt.json \
+  --artifact release-assets/*.whl \
+  --artifact release-assets/*.tar.gz \
+  --custom-sarif release-assets/security-results.sarif \
+  --trivy-sarif release-assets/trivy-results.sarif \
+  --sbom release-assets/sbom.cdx.json
+```
+
+The release job is idempotent: re-running it uploads the evidence again with
+`gh release upload --clobber` rather than failing on an existing release.
 
 ## Tamper model and limitations
 

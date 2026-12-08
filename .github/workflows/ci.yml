@@ -322,3 +322,54 @@ jobs:
             security-receipt.json
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    needs: [attest]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download Python distributions
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: security-py-dist-${{ github.sha }}
+          path: release/dist
+
+      - name: Download security evidence
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: security-evidence-${{ github.sha }}
+          path: release/evidence
+
+      - name: Download custom SARIF report
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: security-validator-sarif
+          path: release/sarif/custom
+
+      - name: Download Trivy SARIF report
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: trivy-supply-chain-report
+          path: release/sarif/trivy
+
+      - name: Publish release with security evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=(
+            release/dist/*
+            release/evidence/sbom.cdx.json
+            release/evidence/security-receipt.json
+            release/sarif/custom/security-results.sarif
+            release/sarif/trivy/trivy-results.sarif
+          )
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --title "$GITHUB_REF_NAME" \
+              --notes "Security evidence: CycloneDX SBOM, custom scanner SARIF, Trivy SARIF, and verified digest-backed security receipt."
+          fi
