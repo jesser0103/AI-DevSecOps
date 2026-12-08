@@ -142,10 +142,12 @@ AI-DevSecOps/
 │   │   ├── observability.py      # CLI Dashboard
 │   │   └── security_validator.py # Orchestrator
 │   ├── reporters/sarif.py        # SARIF 2.1.0 exporter
+│   ├── receipts/                 # Supply-chain receipt creation + verification
 │   ├── types/violations.py       # Data structures
 │   └── policies/allow_list.json  # Shell command allow list
 ├── docs/
-│   └── benchmark-results.md      # Phase 2 offline benchmark & limitations
+│   ├── benchmark-results.md      # Phase 2 offline benchmark & limitations
+│   └── security-receipts.md      # Receipt schema & supply-chain verification
 ├── tests/
 │   ├── fixtures/adversarial/v1/  # Synthetic 22-case corpus + benchmark.json
 │   ├── adversarial_suite.py      # 41 adversarial tests
@@ -463,14 +465,19 @@ python -m security_py.core.debugger app.py --explain
 
 ## 🔧 CI/CD Integration
 
-The GitHub Actions workflow also scans the repository and `uv.lock` with Trivy
-for vulnerabilities, secrets, licences, and misconfigurations. It reports all
-severities and blocks HIGH or CRITICAL findings; Trivy's SARIF report is
-uploaded to Code Scanning and retained as a workflow artifact. The package
-build runs only after quality and security checks pass, then retains the wheel
-and source distribution as workflow artifacts. Pushes to `main` and version
-tags also receive a CycloneDX SBOM, a digest-backed security receipt, and
-GitHub build/SBOM attestations; pull requests do not publish attestations.
+The GitHub Actions workflow scans the repository and `uv.lock` with Trivy for
+vulnerabilities, secrets, licences, and misconfigurations, and audits the
+locked runtime graph with `pip-audit`. Trivy reports all severities and blocks
+HIGH or CRITICAL findings; its SARIF report is uploaded to Code Scanning and
+retained as a workflow artifact. Dependabot opens grouped weekly updates for
+both `uv` dependencies and GitHub Actions. The package build runs only after
+quality and security checks pass, then retains the wheel and source
+distribution as workflow artifacts. Pushes to `main` and version tags also
+receive a CycloneDX SBOM, a digest-backed security receipt, and GitHub
+build/SBOM/receipt attestations; pull requests do not publish attestations. The
+receipt is verified against the built distributions and every report before
+attestation. See [docs/security-receipts.md](docs/security-receipts.md) for the
+schema, verification workflow, and `gh attestation verify` examples.
 
 The active `Protect main` ruleset requires pull requests and passing `quality`,
 `custom-scan`, `supply-chain`, and `build` checks before changes can be merged.
@@ -491,6 +498,27 @@ pushes to `main` and version tags.
 #!/bin/bash
 python -m security_py . || exit 1
 ```
+
+### Supply-chain receipts
+
+Trusted `main` and tag builds publish a digest-backed `security-receipt.json`
+that records the commit, scanner/rule bundle, SARIF/SBOM digests, built
+artifacts, decision, and any time-bound overrides. Verify the receipt and every
+recorded digest before trusting the artifacts:
+
+```bash
+python -m security_py.receipts verify \
+  --receipt security-receipt.json \
+  --commit-sha "$GITHUB_SHA" \
+  --artifact dist/*.whl \
+  --artifact dist/*.tar.gz \
+  --custom-sarif security-results.sarif \
+  --trivy-sarif trivy-results.sarif \
+  --sbom sbom.cdx.json
+```
+
+See [docs/security-receipts.md](docs/security-receipts.md) for the receipt
+schema, tamper model, and GitHub attestation verification commands.
 
 ---
 

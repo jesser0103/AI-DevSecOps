@@ -146,6 +146,13 @@ agent-os/standards/
 .vulnerability-reports/
 security_audit.log
 
+# Supply-chain evidence generated locally or in CI
+requirements-audit.txt
+security-receipt.json
+security-receipt.sigstore.json
+sbom.cdx.json
+*.sarif
+
 # =============================================================================
 # LARGE / BINARY FILES
 # =============================================================================

@@ -78,9 +78,13 @@ security_py/
 │   ├── shell_guard.py    # Layer 3: Shell protection
 │   ├── ai_auditor.py     # Layer 4: LLM + Pydantic guardrails
 │   ├── soc_ledger.py     # Layer 5: SQLite persistence
+│   ├── suppressions.py   # Finding deduplication & time-bound suppressions
 │   ├── observability.py  # CLI Dashboard
 │   ├── debugger.py       # Debugging utilities
 │   └── security_validator.py  # Orchestrator
+├── receipts/             # Supply-chain receipt creation + verification
+├── reporters/
+│   └── sarif.py          # SARIF 2.1.0 exporter
 ├── types/
 │   └── violations.py     # Data structures
 └── policies/
