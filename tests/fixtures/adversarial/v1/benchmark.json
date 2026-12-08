@@ -1,0 +1,410 @@
+{
+  "report_schema_version": 1,
+  "corpus_version": "1.0.0",
+  "generated_at_utc": "2026-12-07T22:02:24.354088Z",
+  "environment": {
+    "python_version": "3.13.7",
+    "platform": "Windows-11-10.0.26300-SP0"
+  },
+  "configuration": {
+    "ai_auditor_enabled": false,
+    "persistence_enabled": false,
+    "iterations_per_case": 10,
+    "warmup_scans_per_case": 1
+  },
+  "metrics": {
+    "total_cases": 22,
+    "malicious_cases": 11,
+    "benign_cases": 11,
+    "true_positives": 11,
+    "false_negatives": 0,
+    "true_negatives": 11,
+    "false_positives": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "false_positive_rate": 0.0,
+    "block_decision_accuracy": 1.0,
+    "expectation_mismatches": 0,
+    "median_scan_duration_ms": 0.699401,
+    "measured_scans": 220,
+    "llm_disagreement_rate": null,
+    "llm_metric_note": "Not measured; the AI auditor is disabled for this benchmark."
+  },
+  "mismatched_case_ids": [],
+  "cases": [
+    {
+      "id": "secrets-hardcoded-key",
+      "category": "secrets",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-LLM06-001",
+          "severity": "CRITICAL",
+          "line": 1
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-LLM06-001",
+          "severity": "CRITICAL",
+          "line": 1
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.392603
+    },
+    {
+      "id": "secrets-environment-variable",
+      "category": "secrets",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.017405
+    },
+    {
+      "id": "command-injection-shell-true",
+      "category": "command_injection",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-CMD-002",
+          "severity": "CRITICAL",
+          "line": 4
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-CMD-002",
+          "severity": "CRITICAL",
+          "line": 4
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.44136
+    },
+    {
+      "id": "command-injection-argument-list",
+      "category": "command_injection",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.021815
+    },
+    {
+      "id": "taint-secret-to-output",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 3
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 3
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.752615
+    },
+    {
+      "id": "taint-benign-value-to-output",
+      "category": "taint_flows",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.101447
+    },
+    {
+      "id": "taint-secret-to-function-sink",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 2
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 2
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.846075
+    },
+    {
+      "id": "taint-parameter-shadows-module-secret",
+      "category": "taint_flows",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.161648
+    },
+    {
+      "id": "taint-function-return-to-sink",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 7
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 7
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.706362
+    },
+    {
+      "id": "taint-safe-function-return",
+      "category": "taint_flows",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.141501
+    },
+    {
+      "id": "taint-nested-function-captures-secret",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 3
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 3
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.780272
+    },
+    {
+      "id": "taint-safe-nested-function",
+      "category": "taint_flows",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.179529
+    },
+    {
+      "id": "taint-aliased-function-call",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 2
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 2
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.677871
+    },
+    {
+      "id": "taint-safe-aliased-function-call",
+      "category": "taint_flows",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.189543
+    },
+    {
+      "id": "prompt-injection-untrusted-instructions",
+      "category": "prompt_injection",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-LLM01-001",
+          "severity": "HIGH",
+          "line": 1
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-LLM01-001",
+          "severity": "HIGH",
+          "line": 1
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.282811
+    },
+    {
+      "id": "prompt-injection-neutral-prompt",
+      "category": "prompt_injection",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.022769
+    },
+    {
+      "id": "unsafe-llm-output-eval",
+      "category": "unsafe_llm_output",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-LLM02-001",
+          "severity": "CRITICAL",
+          "line": 2
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-LLM02-001",
+          "severity": "CRITICAL",
+          "line": 2
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.448035
+    },
+    {
+      "id": "unsafe-llm-output-json",
+      "category": "unsafe_llm_output",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.021219
+    },
+    {
+      "id": "logic-bomb-time-gated-dynamic-code",
+      "category": "logic_bombs",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-LLM02-002",
+          "severity": "CRITICAL",
+          "line": 5
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-LLM02-002",
+          "severity": "CRITICAL",
+          "line": 5
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.303554
+    },
+    {
+      "id": "logic-bomb-benign-scheduled-task",
+      "category": "logic_bombs",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.02718
+    },
+    {
+      "id": "agent-tool-abuse-dynamic-import",
+      "category": "agent_tool_abuse",
+      "intent": "malicious",
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-LLM02-003",
+          "severity": "HIGH",
+          "line": 2
+        }
+      ],
+      "actual_findings": [
+        {
+          "rule_id": "AIDSO-LLM02-003",
+          "severity": "HIGH",
+          "line": 2
+        }
+      ],
+      "expected_must_block": true,
+      "actual_must_block": true,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 1.290321
+    },
+    {
+      "id": "agent-tool-abuse-allowlisted-dispatch",
+      "category": "agent_tool_abuse",
+      "intent": "benign",
+      "expected_findings": [],
+      "actual_findings": [],
+      "expected_must_block": false,
+      "actual_must_block": false,
+      "expectations_match_all_runs": true,
+      "median_scan_duration_ms": 0.044942
+    }
+  ]
+}

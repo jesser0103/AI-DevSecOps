@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from ..core.suppressions import rule_id_for_violation
 from ..types.violations import SecurityViolation, Severity
 
 if TYPE_CHECKING:
@@ -16,10 +17,6 @@ if TYPE_CHECKING:
 
 
 _SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
-_PATTERN_ID = re.compile(r"\b(?:LLM\d{2}|CMD|PY|SQL)-\d{3}\b")
-_OPERATIONAL_RULE = re.compile(
-    r"\b(BLOCKED_COMMAND|UNAUTHORIZED_COMMAND|BLOCKED_ARGUMENT|CONTEXTUALLY_BLOCKED)\b"
-)
 
 
 def _level_for_severity(severity: Severity) -> str:
@@ -47,25 +44,7 @@ def _artifact_uri(file_path: str) -> str | None:
 
 
 def _rule_id(violation: SecurityViolation) -> str:
-    policy_id = getattr(violation, "policy_id", None)
-    if isinstance(policy_id, str) and policy_id:
-        return f"AIDSO-{policy_id}"
-
-    pattern_match = _PATTERN_ID.search(violation.title)
-    if pattern_match:
-        return f"AIDSO-{pattern_match.group(0)}"
-
-    if violation.category == "SEMANTIC_TAINT":
-        suffix = "002" if violation.title == "Direct Sensitive Data Exposure" else "001"
-        return f"AIDSO-TAINT-{suffix}"
-
-    if violation.category == "OPERATIONAL":
-        operational_match = _OPERATIONAL_RULE.search(violation.title)
-        if operational_match:
-            return f"AIDSO-OPS-{operational_match.group(1).replace('_', '-')}-001"
-
-    category = re.sub(r"[^A-Z0-9]+", "-", violation.category.upper()).strip("-")
-    return f"AIDSO-{category or 'SECURITY'}-001"
+    return rule_id_for_violation(violation)
 
 
 def _fingerprint(rule_id: str, artifact_uri: str | None, line: int) -> str:

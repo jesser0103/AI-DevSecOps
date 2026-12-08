@@ -80,11 +80,18 @@ python -m security_py src/
 # Emit SARIF 2.1.0 for CI/code-scanning integrations
 python -m security_py --format sarif src/ > security-results.sarif
 
+# Apply time-bound suppressions during validation
+python -m security_py --suppressions suppressions.json src/
+
 # JSON is the default output format
 python -m security_py --format json src/
 
 # Run the demo
 python -m security_py.demo
+
+# Run offline adversarial corpus tests and benchmark (synthetic fixtures)
+pytest tests/test_adversarial_corpus.py -v
+python scripts/benchmark_adversarial_corpus.py --iterations 10
 
 # Run adversarial tests (41 tests)
 pytest tests/adversarial_suite.py -v
@@ -131,13 +138,21 @@ AI-DevSecOps/
 │   │   ├── shell_guard.py        # Layer 3: Shell protection
 │   │   ├── ai_auditor.py         # Layer 4: LLM + Pydantic
 │   │   ├── soc_ledger.py         # Layer 5: SQLite persistence
+│   │   ├── suppressions.py       # Finding deduplication & time-bound suppressions
 │   │   ├── observability.py      # CLI Dashboard
 │   │   └── security_validator.py # Orchestrator
+│   ├── reporters/sarif.py        # SARIF 2.1.0 exporter
 │   ├── types/violations.py       # Data structures
 │   └── policies/allow_list.json  # Shell command allow list
+├── docs/
+│   └── benchmark-results.md      # Phase 2 offline benchmark & limitations
 ├── tests/
+│   ├── fixtures/adversarial/v1/  # Synthetic 22-case corpus + benchmark.json
 │   ├── adversarial_suite.py      # 41 adversarial tests
-│   └── test_logic_bomb_detection.py  # Advanced threat tests
+│   ├── test_adversarial_corpus.py        # Synthetic corpus regression tests
+│   ├── test_deduplication_and_suppressions.py  # Deduplication & suppression tests
+│   ├── test_property_based_security.py   # Hypothesis parser/SARIF/ledger fuzz tests
+│   └── test_logic_bomb_detection.py      # Advanced threat tests
 ├── Lessons_Python/               # 14 Python lessons (00-13)
 │   ├── Lesson00_Intro.md         # Introduction
 │   ├── Lesson01-08               # Core security
@@ -147,6 +162,7 @@ AI-DevSecOps/
 │   ├── Lesson12_Debugging.md          # Taint traces & diagnostics
 │   └── Lesson13_Model_Bridge.md       # AI Supply Chain & Provenance
 ├── scripts/
+│   ├── benchmark_adversarial_corpus.py   # Offline corpus benchmark runner
 │   └── model_verify.py           # AI model supply chain verification
 ├── pyproject.toml                # Package configuration & dependencies
 └── uv.lock                       # Reproducible lockfile with SHA-256 hashes
@@ -260,10 +276,11 @@ dashboard.print_most_frequent_violator()
 
 ### Layer 2: Semantic (AST Taint Analysis)
 
-- **Source tracking**: `input()`, `os.environ`, file reads
-- **Sink detection**: `print()`, `logging`, `subprocess`
-- **Taint propagation**: Tracks data through variable assignments
-- **Multi-hop flows**: `secret → x → y → print(y)`
+- **Source tracking**: `input()`, `os.environ` / `os.getenv`, file reads, and hardcoded secret patterns
+- **Sink detection**: `print()`, `logging`, `subprocess`, `os.system`, `requests` / `httpx`
+- **Scope, imports & attributes**: Tracks positional/keyword arguments, returns, nested closures, single-file import aliases, and object attributes
+- **Context-checked sanitizers & control flow**: Recognizes `shlex.quote`, `html.escape`, `urllib.parse.quote` / `quote_plus`, and strong hashes only in valid source/sink contexts, alongside branch/early-return/loop/exception paths (static single-file approximation; see [docs/benchmark-results.md](docs/benchmark-results.md) for limitations)
+- **Deduplication & suppressions**: Collapses duplicate source-to-sink findings and supports time-bound suppressions requiring `owner`, `reason`, `expires_at`, and `ticket`
 
 ### Layer 3: Operational (Shell Protection)
 
@@ -335,9 +352,21 @@ print(f"Direction: {drift.drift_direction}")  # AI_LEADING or AST_LEADING
 
 ---
 
-## 🧪 Testing
+## 🧪 Testing & Benchmark
 
 ```bash
+# Run full offline CI test suite with coverage (excludes 5 Ollama/DeepSeek-R1 tests)
+pytest tests -q --ignore=tests/test_vulnerability.py \
+  --deselect tests/test_logic_bomb_detection.py::TestWashedSecrets::test_md5_washed_secret_to_log \
+  --deselect tests/test_logic_bomb_detection.py::TestHiddenStateLogic::test_user_based_trigger \
+  --deselect tests/test_logic_bomb_detection.py::TestInsecureDecorators::test_auth_decorator_always_passes \
+  --deselect tests/test_logic_bomb_detection.py::TestInsecureDecorators::test_auth_decorator_with_env_bypass \
+  --deselect tests/test_logic_bomb_detection.py::TestComplexAttacks::test_washed_secret_with_time_bomb \
+  --cov=security_py --cov-report=term-missing
+
+# Run synthetic adversarial corpus benchmark (AI auditor disabled; synthetic fixtures only)
+python scripts/benchmark_adversarial_corpus.py --iterations 10
+
 # Run all 41 adversarial tests
 pytest tests/adversarial_suite.py -v
 
@@ -347,6 +376,8 @@ pytest tests/adversarial_suite.py --cov=security_py --cov-report=html
 # Run specific test class
 pytest tests/adversarial_suite.py::TestSemanticLayer -v
 ```
+
+See [docs/benchmark-results.md](docs/benchmark-results.md) for the recorded offline benchmark metrics, Phase 2 supported behaviors, known limitations, and synthetic-corpus caveats.
 
 ### Test Categories
 

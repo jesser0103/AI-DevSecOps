@@ -37,6 +37,21 @@ jobs:
       - name: Check types
         run: uv run --locked mypy src
 
+      - name: Benchmark offline adversarial corpus
+        run: |
+          uv run --locked python scripts/benchmark_adversarial_corpus.py \
+            --iterations 10 \
+            --output benchmark-results.json
+
+      - name: Upload offline benchmark report
+        if: always() && hashFiles('benchmark-results.json') != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: offline-adversarial-benchmark
+          path: benchmark-results.json
+          if-no-files-found: error
+          retention-days: 30
+
       # The five deselected cases require Ollama with DeepSeek-R1, unavailable in CI.
       - name: Run offline tests and coverage
         run: |

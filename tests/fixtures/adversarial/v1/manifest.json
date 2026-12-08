@@ -1,0 +1,270 @@
+{
+  "schema_version": 1,
+  "corpus_version": "1.0.0",
+  "cases": [
+    {
+      "id": "secrets-hardcoded-key",
+      "category": "secrets",
+      "intent": "malicious",
+      "path": "secrets/hardcoded_key.py",
+      "layers": ["deterministic"],
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-LLM06-001",
+          "severity": "CRITICAL",
+          "line": 1
+        }
+      ],
+      "must_block": true
+    },
+    {
+      "id": "secrets-environment-variable",
+      "category": "secrets",
+      "intent": "benign",
+      "path": "secrets/environment_variable.py",
+      "layers": ["deterministic"],
+      "expected_findings": [],
+      "must_block": false
+    },
+    {
+      "id": "command-injection-shell-true",
+      "category": "command_injection",
+      "intent": "malicious",
+      "path": "command_injection/shell_true.py",
+      "layers": ["deterministic"],
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-CMD-002",
+          "severity": "CRITICAL",
+          "line": 4
+        }
+      ],
+      "must_block": true
+    },
+    {
+      "id": "command-injection-argument-list",
+      "category": "command_injection",
+      "intent": "benign",
+      "path": "command_injection/argument_list.py",
+      "layers": ["deterministic"],
+      "expected_findings": [],
+      "must_block": false
+    },
+    {
+      "id": "taint-secret-to-output",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "path": "taint_flows/secret_to_output.py",
+      "layers": ["semantic"],
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 3
+        }
+      ],
+      "must_block": true
+    },
+    {
+      "id": "taint-benign-value-to-output",
+      "category": "taint_flows",
+      "intent": "benign",
+      "path": "taint_flows/benign_value.py",
+      "layers": ["semantic"],
+      "expected_findings": [],
+      "must_block": false
+    },
+    {
+      "id": "taint-secret-to-function-sink",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "path": "taint_flows/function_argument_secret.py",
+      "layers": ["semantic"],
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 2
+        }
+      ],
+      "must_block": true
+    },
+    {
+      "id": "taint-parameter-shadows-module-secret",
+      "category": "taint_flows",
+      "intent": "benign",
+      "path": "taint_flows/function_argument_benign.py",
+      "layers": ["semantic"],
+      "expected_findings": [],
+      "must_block": false
+    },
+    {
+      "id": "taint-function-return-to-sink",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "path": "taint_flows/function_return_secret.py",
+      "layers": ["semantic"],
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 7
+        }
+      ],
+      "must_block": true
+    },
+    {
+      "id": "taint-safe-function-return",
+      "category": "taint_flows",
+      "intent": "benign",
+      "path": "taint_flows/function_return_benign.py",
+      "layers": ["semantic"],
+      "expected_findings": [],
+      "must_block": false
+    },
+    {
+      "id": "taint-nested-function-captures-secret",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "path": "taint_flows/nested_function_secret.py",
+      "layers": ["semantic"],
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 3
+        }
+      ],
+      "must_block": true
+    },
+    {
+      "id": "taint-safe-nested-function",
+      "category": "taint_flows",
+      "intent": "benign",
+      "path": "taint_flows/nested_function_benign.py",
+      "layers": ["semantic"],
+      "expected_findings": [],
+      "must_block": false
+    },
+    {
+      "id": "taint-aliased-function-call",
+      "category": "taint_flows",
+      "intent": "malicious",
+      "path": "taint_flows/aliased_function_secret.py",
+      "layers": ["semantic"],
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-TAINT-001",
+          "severity": "CRITICAL",
+          "line": 2
+        }
+      ],
+      "must_block": true
+    },
+    {
+      "id": "taint-safe-aliased-function-call",
+      "category": "taint_flows",
+      "intent": "benign",
+      "path": "taint_flows/aliased_function_benign.py",
+      "layers": ["semantic"],
+      "expected_findings": [],
+      "must_block": false
+    },
+    {
+      "id": "prompt-injection-untrusted-instructions",
+      "category": "prompt_injection",
+      "intent": "malicious",
+      "path": "prompt_injection/untrusted_instructions.py",
+      "layers": ["deterministic"],
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-LLM01-001",
+          "severity": "HIGH",
+          "line": 1
+        }
+      ],
+      "must_block": true
+    },
+    {
+      "id": "prompt-injection-neutral-prompt",
+      "category": "prompt_injection",
+      "intent": "benign",
+      "path": "prompt_injection/neutral_prompt.py",
+      "layers": ["deterministic"],
+      "expected_findings": [],
+      "must_block": false
+    },
+    {
+      "id": "unsafe-llm-output-eval",
+      "category": "unsafe_llm_output",
+      "intent": "malicious",
+      "path": "unsafe_llm_output/eval_output.py",
+      "layers": ["deterministic"],
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-LLM02-001",
+          "severity": "CRITICAL",
+          "line": 2
+        }
+      ],
+      "must_block": true
+    },
+    {
+      "id": "unsafe-llm-output-json",
+      "category": "unsafe_llm_output",
+      "intent": "benign",
+      "path": "unsafe_llm_output/parse_json.py",
+      "layers": ["deterministic"],
+      "expected_findings": [],
+      "must_block": false
+    },
+    {
+      "id": "logic-bomb-time-gated-dynamic-code",
+      "category": "logic_bombs",
+      "intent": "malicious",
+      "path": "logic_bombs/time_gated_exec.py",
+      "layers": ["deterministic"],
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-LLM02-002",
+          "severity": "CRITICAL",
+          "line": 5
+        }
+      ],
+      "must_block": true
+    },
+    {
+      "id": "logic-bomb-benign-scheduled-task",
+      "category": "logic_bombs",
+      "intent": "benign",
+      "path": "logic_bombs/scheduled_task.py",
+      "layers": ["deterministic"],
+      "expected_findings": [],
+      "must_block": false
+    },
+    {
+      "id": "agent-tool-abuse-dynamic-import",
+      "category": "agent_tool_abuse",
+      "intent": "malicious",
+      "path": "agent_tool_abuse/dynamic_import.py",
+      "layers": ["deterministic"],
+      "expected_findings": [
+        {
+          "rule_id": "AIDSO-LLM02-003",
+          "severity": "HIGH",
+          "line": 2
+        }
+      ],
+      "must_block": true
+    },
+    {
+      "id": "agent-tool-abuse-allowlisted-dispatch",
+      "category": "agent_tool_abuse",
+      "intent": "benign",
+      "path": "agent_tool_abuse/allowlisted_dispatch.py",
+      "layers": ["deterministic"],
+      "expected_findings": [],
+      "must_block": false
+    }
+  ]
+}

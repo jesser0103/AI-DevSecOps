@@ -15,6 +15,14 @@ from .core.policy_engine import Policy, PolicyEngine, PolicyType
 from .core.scan_engine import OWASP_LLM_PATTERNS, ScanEngine
 from .core.security_validator import SecurityValidator
 from .core.shell_guard import ShellGuard
+from .core.suppressions import (
+    SuppressedFinding,
+    Suppression,
+    SuppressionValidationError,
+    apply_suppressions,
+    deduplicate_violations,
+    load_suppressions_from_file,
+)
 from .core.taint_visitor import TaintedData, TaintVisitor
 from .types.violations import (
     OperationalViolation,
@@ -39,7 +47,13 @@ __all__ = [
     "SemanticViolation",
     "Severity",
     "ShellGuard",
+    "SuppressedFinding",
+    "Suppression",
+    "SuppressionValidationError",
     "TaintVisitor",
     "TaintedData",
     "ViolationStatus",
+    "apply_suppressions",
+    "deduplicate_violations",
+    "load_suppressions_from_file",
 ]
