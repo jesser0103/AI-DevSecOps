@@ -175,6 +175,22 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv and locked dependencies
+        run: |
+          python -m pip install uv==0.9.29
+          uv sync --extra dev --locked
+
+      - name: Audit locked runtime dependencies
+        run: |
+          uv export --locked --no-dev --no-emit-project \
+            --format requirements-txt --no-hashes \
+            --output-file requirements-audit.txt
+          uv run --locked pip-audit --requirement requirements-audit.txt
+
   build:
     needs: [quality, custom-scan, supply-chain]
     runs-on: ubuntu-latest
@@ -210,6 +226,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      artifact-metadata: write
       attestations: write
       contents: read
       id-token: write
@@ -249,9 +266,14 @@ jobs:
           output: sbom.cdx.json
           exit-code: "0"
 
+      - name: Install uv and locked dependencies
+        run: |
+          python -m pip install uv==0.9.29
+          uv sync --no-dev --locked
+
       - name: Create security receipt
         run: |
-          python scripts/create_security_receipt.py \
+          uv run --locked python scripts/create_security_receipt.py \
             --commit-sha "$GITHUB_SHA" \
             --trivy-version 0.70.0 \
             --artifact dist/*.whl \
@@ -259,7 +281,19 @@ jobs:
             --custom-sarif reports/custom/security-results.sarif \
             --trivy-sarif reports/trivy/trivy-results.sarif \
             --sbom sbom.cdx.json \
+            --strict-sarif \
             --output security-receipt.json
+
+      - name: Verify security receipt
+        run: |
+          uv run --locked python -m security_py.receipts verify \
+            --receipt security-receipt.json \
+            --commit-sha "$GITHUB_SHA" \
+            --artifact dist/*.whl \
+            --artifact dist/*.tar.gz \
+            --custom-sarif reports/custom/security-results.sarif \
+            --trivy-sarif reports/trivy/trivy-results.sarif \
+            --sbom sbom.cdx.json
 
       - name: Attest package provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
