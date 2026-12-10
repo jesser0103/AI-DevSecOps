@@ -1,0 +1,272 @@
+# Phase 4: Shared scan service
+
+Phase 4 wraps the existing five-layer scanner and the Phase 3 receipt verifier in
+a tenant-scoped FastAPI service backed by PostgreSQL. It does **not** reimplement
+scanning or evidence formats: workers call the same `SecurityValidator` pipeline,
+and service evidence uses the same canonical digest helpers as release receipts.
+
+```
+┌──────────┐   JWT + tenant path    ┌──────────────────┐
+│  client  │ ─────────────────────▶ │  FastAPI service │
+└──────────┘                        │  RBAC + OpenAPI  │
+                                    └────────┬─────────┘
+                                             │ enqueue / query
+                                    ┌────────▼─────────┐
+                                    │    PostgreSQL    │
+                                    │ jobs · findings  │
+                                    │ overrides · proof│
+                                    └────────▲─────────┘
+                                             │ claim (SKIP LOCKED)
+                                    ┌────────┴─────────┐
+                                    │  scan worker(s)  │
+                                    │  5-layer scanner │
+                                    └──────────────────┘
+```
+
+## Components
+
+| Component | Entry point | Responsibility |
+|-----------|-------------|----------------|
+| API | `security-service` | OpenAPI, JWT auth, tenant RBAC, queue submission, findings, overrides, evidence, dashboard |
+| Worker | `security-worker` | Claims queued jobs, scans a registered checkout, applies active overrides, stores findings and evidence |
+| Admin CLI | `security-admin` / `python -m security_py.service` | Schema bootstrap, tenant creation, membership management |
+| Dashboard | `GET /dashboard/{tenant}` | Server-rendered HTML for risk, blocking findings, expiring overrides, evidence health |
+
+The API and worker are separate processes. Scale workers horizontally; each job
+is claimed by exactly one worker.
+
+## Quick start
+
+PostgreSQL is the production backend. SQLite (`sqlite+aiosqlite://`) exists only
+for offline tests.
+
+```bash
+# 1. Start PostgreSQL
+docker run -d --name aida-postgres \
+  -e POSTGRES_USER=aida \
+  -e POSTGRES_PASSWORD=aida-test \
+  -e POSTGRES_DB=aida \
+  -p 5432:5432 postgres:16-alpine
+
+# 2. Configure the service (shell examples)
+export SECURITY_SERVICE_DATABASE_URL=postgresql+asyncpg://aida:aida-test@127.0.0.1:5432/aida
+export SECURITY_SERVICE_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export SECURITY_SERVICE_JWT_ISSUER=https://issuer.example
+export SECURITY_SERVICE_SCAN_ROOT=/srv/checkouts
+export SECURITY_SERVICE_AUTO_CREATE_SCHEMA=true
+
+# 3. Install and bootstrap
+uv sync --extra dev --extra service
+uv run security-admin init-db
+uv run security-admin create-tenant \
+  --slug acme --name "Acme Corp" --admin-subject alice
+
+# 4. Run API and worker
+uv run security-service --host 0.0.0.0 --port 8080
+uv run security-worker
+```
+
+Local browser sessions over plain HTTP also need
+`SECURITY_SERVICE_SESSION_COOKIE_SECURE=false`. Keep the cookie `Secure` in
+production.
+
+## Configuration
+
+All variables use the `SECURITY_SERVICE_` prefix.
+
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `DATABASE_URL` | required | `postgresql+asyncpg://…`; plain `postgresql://` and `postgres://` are normalized |
+| `JWT_SECRET` | — | HS256 shared secret, at least 32 characters. Exactly one of `JWT_SECRET`/`JWKS_URL` is required |
+| `JWKS_URL` | — | OIDC JWKS endpoint (http/https). Defaults to RS256 |
+| `JWT_ISSUER` | — | Optional `iss` check |
+| `JWT_AUDIENCE` | — | Optional `aud` check |
+| `JWT_ALGORITHMS` | inferred | Comma-separated allowlist; defaults to `HS256` for a shared secret, `RS256` for JWKS |
+| `SCAN_ROOT` | `.` | Every repository path must resolve inside this directory |
+| `AUTO_CREATE_SCHEMA` | `true` (env) | Runs `create_all` on API startup; set `false` once migrations exist |
+| `SESSION_COOKIE_NAME` | `security_session` | Dashboard cookie name |
+| `SESSION_COOKIE_SECURE` | `true` | Set `false` only for local HTTP |
+| `WORKER_POLL_SECONDS` | `2.0` | Idle poll interval |
+| `WORKER_VISIBILITY_TIMEOUT_SECONDS` | `300` | A `running` lock older than this is recovered |
+| `WORKER_MAX_ATTEMPTS` | `3` | Attempts before a job is marked `failed` |
+| `MAX_SOURCE_FILE_BYTES` | `1000000` | Files larger than this are skipped by the scanner wrapper |
+| `OTEL_ENABLED` | `false` | Installs the OpenTelemetry tracer provider |
+| `OTEL_SERVICE_NAME` | `ai-devsecops-service` | `service.name` resource attribute |
+| `OTEL_EXPORTER_ENDPOINT` | — | OTLP/HTTP traces endpoint; spans are dropped when unset |
+
+`SCAN_ROOT` is a hard boundary: repository creation and worker execution both
+reject paths that escape it, including symlink-resolved paths.
+
+## Authentication and RBAC
+
+Tokens must be JWTs with `exp` and `sub`. Send them as
+`Authorization: Bearer <token>`.
+
+- **HS256**: configure `JWT_SECRET`.
+- **OIDC / RS256**: configure `JWKS_URL`; the signing key is selected by `kid`.
+  Set `JWT_ISSUER` and `JWT_AUDIENCE` when the issuer is shared.
+
+Authorization is tenant-scoped. The tenant is part of the URL, and the caller
+must have a `Membership` row in that tenant. Non-members receive `404` so tenant
+existence is not disclosed. Cross-tenant object IDs are filtered by tenant in
+every query.
+
+| Permission | developer | reviewer | security engineer | administrator |
+|------------|:---------:|:--------:|:-----------------:|:-------------:|
+| `scan:create` | ✓ | ✓ | ✓ | ✓ |
+| `scan:read` | ✓ | ✓ | ✓ | ✓ |
+| `finding:read` | ✓ | ✓ | ✓ | ✓ |
+| `finding:update` | — | ✓ | ✓ | ✓ |
+| `override:read` | ✓ | ✓ | ✓ | ✓ |
+| `override:manage` | — | ✓ | ✓ | ✓ |
+| `receipt:read` | ✓ | ✓ | ✓ | ✓ |
+| `repository:manage` | — | — | ✓ | ✓ |
+| `dashboard:read` | ✓ | ✓ | ✓ | ✓ |
+| `member:manage` | — | — | — | ✓ |
+
+`member:manage` is enforced by the admin CLI (`add-member`); tenant membership is
+not mutable through the HTTP API in Phase 4.
+
+### Browser dashboard session
+
+`POST /api/v1/auth/session` accepts a bearer token and sets an `HttpOnly`,
+`SameSite=Lax` cookie. The cookie is accepted **only** by the HTML dashboard
+route. API routes and all mutations require a bearer token, so a stolen cookie
+cannot submit scans or change findings.
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/v1/auth/session \
+  -H 'content-type: application/json' \
+  -d '{"token":"<jwt>"}'
+```
+
+## API surface
+
+| Method | Path | Permission |
+|--------|------|------------|
+| `GET` | `/healthz`, `/readyz` | none |
+| `POST` | `/api/v1/auth/session` | valid token |
+| `GET` | `/api/v1/me` | valid token |
+| `POST` / `GET` | `/api/v1/tenants/{tenant}/repositories` | `repository:manage` / `scan:read` |
+| `POST` | `/api/v1/tenants/{tenant}/repositories/{repo}/scans` | `scan:create` |
+| `GET` | `/api/v1/tenants/{tenant}/scans` | `scan:read` |
+| `GET` | `/api/v1/tenants/{tenant}/scans/{job_id}` | `scan:read` |
+| `GET` | `/api/v1/tenants/{tenant}/findings` | `finding:read` |
+| `PATCH` | `/api/v1/tenants/{tenant}/findings/{finding_id}` | `finding:update` |
+| `GET` / `POST` | `/api/v1/tenants/{tenant}/overrides` | `override:read` / `override:manage` |
+| `POST` | `/api/v1/tenants/{tenant}/overrides/{id}/revoke` | `override:manage` |
+| `GET` | `/api/v1/tenants/{tenant}/receipts/{job_id}` | `receipt:read` |
+| `GET` | `/api/v1/tenants/{tenant}/receipts/{job_id}/verify` | `receipt:read` |
+| `GET` | `/api/v1/tenants/{tenant}/dashboard` | `dashboard:read` |
+| `GET` | `/dashboard/{tenant}` | `dashboard:read` (cookie or bearer) |
+
+OpenAPI is served at `/docs` and `/openapi.json`.
+
+### Idempotent scan submission
+
+`POST …/scans` accepts an optional `Idempotency-Key` header. If omitted, the key
+defaults to `{repository}:{commit_sha}`. The unique `(tenant_id,
+idempotency_key)` constraint makes duplicate submissions return the existing job
+with `200` instead of creating another scan; a newly created job returns `201`.
+
+## Queue and worker semantics
+
+- Jobs are rows in `scan_jobs` with status `queued`, `running`, `succeeded`, or
+  `failed`.
+- Claims use `SELECT … FOR UPDATE SKIP LOCKED` on PostgreSQL, so concurrent
+  workers never take the same row. SQLite serializes writers and omits the lock
+  clause.
+- A claim increments `attempts` and records `locked_by` / `locked_at`.
+- Failed attempts are requeued with bounded exponential backoff
+  (`min(2**attempts, 60)` seconds) until `max_attempts`, then marked `failed`.
+- Every worker iteration first recovers `running` jobs whose lock is older than
+  the visibility timeout. Exhausted jobs become `failed` with an error message.
+- A job that already has evidence is treated as succeeded, so redelivery after a
+  partial failure cannot create a second evidence row. Findings from the current
+  attempt are replaced within the same transaction.
+- Scanning runs in a thread (`asyncio.to_thread`) so the event loop stays
+  responsive. Isolation is process-level, not a per-job container yet.
+
+## Service evidence
+
+Stored evidence uses schema `scan-evidence/1.0` and is intentionally distinct
+from the signed release receipt in `docs/security-receipts.md`.
+
+It records:
+
+- tenant, repository slug, commit SHA, and scan job ID;
+- a source-tree digest and the serialized scanner findings;
+- the SARIF document digest and the finding snapshot digest;
+- the re-derived decision (`BLOCK` for unsuppressed HIGH/CRITICAL,
+  `MANUAL_REVIEW` for other findings, `APPROVE` when none remain);
+- the active override snapshot with owner, reason, ticket, and expiry;
+- scanner version and `model` metadata (`not-invoked` when Layer 4 is off);
+- a canonical `receipt_digest` over the payload.
+
+`GET …/receipts/{job_id}/verify` re-checks the digest, the derived decision, the
+override expiry rules, and — when findings are available — that the evidence
+snapshot matches the findings stored in PostgreSQL. A modified decision fails
+even if an attacker recomputes `receipt_digest`, because the decision is derived
+from findings rather than trusted.
+
+## Dashboard
+
+`GET /dashboard/{tenant}` renders:
+
+- risk by repository (active, blocking, suppressed, latest commit/decision);
+- unsuppressed HIGH/CRITICAL findings with commit, receipt ID, and remediation state;
+- model usage and drift across recorded evidence;
+- overrides expiring within seven days;
+- evidence verification counts and LLM invocation counts.
+
+The JSON equivalent is `GET /api/v1/tenants/{tenant}/dashboard`. Risk reflects
+the latest scan per repository; older scans remain available as history through
+the scans and findings endpoints.
+
+## OpenTelemetry redaction
+
+Telemetry is opt-in. When enabled, spans may carry identifiers, counts,
+durations, and decisions. FastAPI requests are instrumented, and worker
+`scan.process` spans carry job ID, worker ID, attempt number, and error type
+only. `sanitize_attributes` drops any attribute whose name contains markers such
+as `authorization`, `code`, `content`, `cookie`, `credential`, `diff`,
+`password`, `prompt`, `response`, `secret`, `source`, or `token`. Only scalar
+values are kept and strings are truncated to 128 characters.
+
+Never add source snippets, diffs, prompts, model responses, tokens, or
+credentials to span attributes. The sanitizer is a safety net, not permission to
+log sensitive data.
+
+## Tests
+
+```bash
+# Offline (SQLite)
+uv run pytest tests/service -v
+
+# PostgreSQL (matches CI)
+docker run -d --name aida-test-pg \
+  -e POSTGRES_USER=aida -e POSTGRES_PASSWORD=aida-test -e POSTGRES_DB=aida \
+  -p 55432:5432 postgres:16-alpine
+export SECURITY_SERVICE_TEST_DATABASE_URL=postgresql+asyncpg://aida:aida-test@127.0.0.1:55432/aida
+uv run pytest tests/service -v
+```
+
+The suite covers tenant isolation, RBAC boundaries, path confinement, the full
+queued-scan path, idempotent redelivery, stale-lock recovery, retry exhaustion,
+override lifecycle and expiry, dashboard aggregation, evidence tampering, and
+telemetry redaction.
+
+CI runs the same tests in a dedicated `service` job with a PostgreSQL 16 service
+container.
+
+## Phase 4 limitations
+
+- Schema bootstrap uses SQLAlchemy `create_all`, not versioned migrations.
+  Migrations are a Phase 5 concern; set `AUTO_CREATE_SCHEMA=false` only after
+  migrations exist.
+- The dashboard cookie carries the original JWT. There is no server-side session
+  revocation beyond token expiry.
+- Workers trust checkouts already present under `SCAN_ROOT`; cloning and
+  per-job sandboxing are out of scope.
+- Service evidence is a queryable operational proof, not a signature. Release
+  receipts plus GitHub attestations remain the portable release proof.

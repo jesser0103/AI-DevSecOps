@@ -26,7 +26,7 @@ jobs:
       - name: Install uv and locked dependencies
         run: |
           python -m pip install uv==0.9.29
-          uv sync --extra dev --locked
+          uv sync --extra dev --extra service --locked
 
       - name: Check Ruff lint
         run: uv run --locked ruff check .
@@ -64,6 +64,41 @@ jobs:
             --deselect tests/test_logic_bomb_detection.py::TestComplexAttacks::test_washed_secret_with_time_bomb \
             --cov=security_py \
             --cov-report=term-missing
+
+  service:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: aida
+          POSTGRES_PASSWORD: aida-test
+          POSTGRES_DB: aida
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aida -d aida"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SECURITY_SERVICE_TEST_DATABASE_URL: postgresql+asyncpg://aida:aida-test@127.0.0.1:5432/aida
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv and locked dependencies
+        run: |
+          python -m pip install uv==0.9.29
+          uv sync --extra dev --extra service --locked
+
+      - name: Run service tests against PostgreSQL
+        run: uv run --locked pytest tests/service -v
 
   custom-scan:
     runs-on: ubuntu-latest
@@ -192,7 +227,7 @@ jobs:
           uv run --locked pip-audit --requirement requirements-audit.txt
 
   build:
-    needs: [quality, custom-scan, supply-chain]
+    needs: [quality, service, custom-scan, supply-chain]
     runs-on: ubuntu-latest
     permissions:
       contents: read

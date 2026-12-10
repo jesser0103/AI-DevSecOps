@@ -1,0 +1,172 @@
+"""Runtime configuration for the shared security service.
+
+Settings come from ``SECURITY_SERVICE_*`` environment variables. The service is
+designed for PostgreSQL; SQLite is supported only so the offline test suite can
+exercise the same SQLAlchemy models without an external database.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+class ConfigurationError(RuntimeError):
+    """Raised when the service configuration is invalid."""
+
+
+class ScanPathError(ValueError):
+    """Raised when a repository path escapes the configured scan root."""
+
+
+def _env(name: str, default: str | None = None) -> str | None:
+    return os.environ.get(f"SECURITY_SERVICE_{name}", default)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = _env(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = _env(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"SECURITY_SERVICE_{name} must be an integer") from exc
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = _env(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"SECURITY_SERVICE_{name} must be a number") from exc
+
+
+def _env_tuple(name: str) -> tuple[str, ...]:
+    raw = _env(name)
+    if not raw:
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+@dataclass(frozen=True)
+class ServiceSettings:
+    """Validated configuration for the API and worker processes."""
+
+    database_url: str
+    jwt_secret: str | None = None
+    jwks_url: str | None = None
+    jwt_issuer: str | None = None
+    jwt_audience: str | None = None
+    jwt_algorithms: tuple[str, ...] = ()
+    scan_root: Path = Path(".")
+    auto_create_schema: bool = False
+    session_cookie_name: str = "security_session"
+    session_cookie_secure: bool = True
+    worker_poll_seconds: float = 2.0
+    worker_visibility_timeout_seconds: int = 300
+    worker_max_attempts: int = 3
+    max_source_file_bytes: int = 1_000_000
+    otel_enabled: bool = False
+    otel_service_name: str = "ai-devsecops-service"
+    otel_exporter_endpoint: str | None = None
+
+    @property
+    def normalized_database_url(self) -> str:
+        """Return an async SQLAlchemy URL for the configured database."""
+        url = self.database_url
+        if url.startswith("postgres://"):
+            return "postgresql+asyncpg://" + url[len("postgres://") :]
+        if url.startswith("postgresql://"):
+            return "postgresql+asyncpg://" + url[len("postgresql://") :]
+        return url
+
+    @property
+    def is_postgres(self) -> bool:
+        return self.normalized_database_url.startswith("postgresql+asyncpg://")
+
+    @property
+    def algorithms(self) -> tuple[str, ...]:
+        if self.jwt_algorithms:
+            return self.jwt_algorithms
+        return ("HS256",) if self.jwt_secret is not None else ("RS256",)
+
+    @classmethod
+    def from_env(cls) -> ServiceSettings:
+        """Build settings from ``SECURITY_SERVICE_*`` variables."""
+        database_url = _env("DATABASE_URL")
+        if not database_url:
+            raise ConfigurationError("SECURITY_SERVICE_DATABASE_URL is required")
+
+        scan_root = Path(_env("SCAN_ROOT", ".") or ".").expanduser()
+        settings = cls(
+            database_url=database_url,
+            jwt_secret=_env("JWT_SECRET"),
+            jwks_url=_env("JWKS_URL"),
+            jwt_issuer=_env("JWT_ISSUER"),
+            jwt_audience=_env("JWT_AUDIENCE"),
+            jwt_algorithms=_env_tuple("JWT_ALGORITHMS"),
+            scan_root=scan_root,
+            auto_create_schema=_env_bool("AUTO_CREATE_SCHEMA", True),
+            session_cookie_name=_env("SESSION_COOKIE_NAME", "security_session")
+            or "security_session",
+            session_cookie_secure=_env_bool("SESSION_COOKIE_SECURE", True),
+            worker_poll_seconds=_env_float("WORKER_POLL_SECONDS", 2.0),
+            worker_visibility_timeout_seconds=_env_int("WORKER_VISIBILITY_TIMEOUT_SECONDS", 300),
+            worker_max_attempts=_env_int("WORKER_MAX_ATTEMPTS", 3),
+            max_source_file_bytes=_env_int("MAX_SOURCE_FILE_BYTES", 1_000_000),
+            otel_enabled=_env_bool("OTEL_ENABLED", False),
+            otel_service_name=_env("OTEL_SERVICE_NAME", "ai-devsecops-service")
+            or "ai-devsecops-service",
+            otel_exporter_endpoint=_env("OTEL_EXPORTER_ENDPOINT"),
+        )
+        settings.validate()
+        return settings
+
+    def validate(self) -> None:
+        """Fail fast on unsafe or incomplete settings."""
+        url = self.normalized_database_url
+        if not url.startswith(("postgresql+asyncpg://", "sqlite+aiosqlite://")):
+            raise ConfigurationError(
+                "SECURITY_SERVICE_DATABASE_URL must use PostgreSQL "
+                "(postgresql+asyncpg://) or the SQLite test backend (sqlite+aiosqlite://)"
+            )
+        if (self.jwt_secret is None) == (self.jwks_url is None):
+            raise ConfigurationError("Configure exactly one of JWT_SECRET or JWKS_URL")
+
+        if self.jwt_secret is not None and len(self.jwt_secret) < 32:
+            raise ConfigurationError("JWT_SECRET must be at least 32 characters")
+        if self.jwks_url is not None and not self.jwks_url.startswith(("https://", "http://")):
+            raise ConfigurationError("JWKS_URL must be an http(s) URL")
+        if self.scan_root and not self.scan_root.exists():
+            raise ConfigurationError(f"SCAN_ROOT does not exist: {self.scan_root}")
+        if self.worker_poll_seconds <= 0:
+            raise ConfigurationError("WORKER_POLL_SECONDS must be positive")
+        if self.worker_visibility_timeout_seconds <= 0:
+            raise ConfigurationError("WORKER_VISIBILITY_TIMEOUT_SECONDS must be positive")
+        if self.worker_max_attempts <= 0:
+            raise ConfigurationError("WORKER_MAX_ATTEMPTS must be positive")
+
+    def resolve_scan_path(self, source_path: str) -> Path:
+        """Resolve a repository path and require it to stay under ``scan_root``."""
+        root = self.scan_root.expanduser().resolve(strict=True)
+        candidate = Path(source_path)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_dir():
+            raise ScanPathError(f"Repository path is not a directory: {resolved}")
+        try:
+            resolved.relative_to(root)
+        except ValueError as exc:
+            raise ScanPathError(f"Repository path escapes SCAN_ROOT: {resolved}") from exc
+        return resolved

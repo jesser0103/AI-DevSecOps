@@ -62,10 +62,10 @@ python -m venv .venv
 # source .venv/bin/activate   # Linux/Mac
 
 # Install with locked dependencies (recommended, using uv)
-uv sync --extra dev --locked
+uv sync --extra dev --extra service --locked
 
 # Or install editable with pip
-pip install -e ".[dev]"
+pip install -e ".[dev,service]"
 ```
 
 ### Run Security Scan
@@ -106,6 +106,35 @@ python -m security_py.core.observability
 python scripts/model_verify.py --canary
 ```
 
+### Shared Service (Phase 4)
+
+The scanner can run as a tenant-scoped FastAPI service with a PostgreSQL-backed
+queue. The five-layer scanner and receipt verification are unchanged; the
+service wraps them.
+
+```bash
+# Start PostgreSQL
+docker run -d --name aida-postgres \
+  -e POSTGRES_USER=aida -e POSTGRES_PASSWORD=aida-test -e POSTGRES_DB=aida \
+  -p 5432:5432 postgres:16-alpine
+
+# Configure
+export SECURITY_SERVICE_DATABASE_URL=postgresql+asyncpg://aida:aida-test@127.0.0.1:5432/aida
+export SECURITY_SERVICE_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export SECURITY_SERVICE_SCAN_ROOT=/srv/checkouts
+
+# Bootstrap tenant and run API + worker
+uv run security-admin init-db
+uv run security-admin create-tenant --slug acme --name "Acme" --admin-subject alice
+uv run security-service --port 8080
+uv run security-worker
+```
+
+OpenAPI is at `http://127.0.0.1:8080/docs`; the dashboard is at
+`http://127.0.0.1:8080/dashboard/acme`. See
+[`docs/phase4-service.md`](docs/phase4-service.md) for RBAC, queue recovery,
+evidence verification, telemetry redaction, and deployment details.
+
 ### Example Output
 
 ```
@@ -143,15 +172,20 @@ AI-DevSecOps/
 │   │   └── security_validator.py # Orchestrator
 │   ├── reporters/sarif.py        # SARIF 2.1.0 exporter
 │   ├── receipts/                 # Supply-chain receipt creation + verification
+│   ├── service/                  # Phase 4 settings, DB, auth, RBAC, evidence, queue
+│   ├── api/                      # FastAPI app, routes, dashboard template
+│   ├── workers/                  # PostgreSQL queue worker (security-worker)
 │   ├── types/violations.py       # Data structures
 │   └── policies/allow_list.json  # Shell command allow list
 ├── docs/
 │   ├── benchmark-results.md      # Phase 2 offline benchmark & limitations
+│   ├── phase4-service.md         # Shared service: API, RBAC, queue, evidence
 │   ├── security-receipts.md      # Receipt schema & supply-chain verification
 │   └── threat-model.md           # Assets, trust boundaries & controls
 ├── tests/
 │   ├── fixtures/adversarial/v1/  # Synthetic 22-case corpus + benchmark.json
 │   ├── adversarial_suite.py      # 41 adversarial tests
+│   ├── service/                  # Tenant isolation, queue, evidence, dashboard tests
 │   ├── test_adversarial_corpus.py        # Synthetic corpus regression tests
 │   ├── test_deduplication_and_suppressions.py  # Deduplication & suppression tests
 │   ├── test_property_based_security.py   # Hypothesis parser/SARIF/ledger fuzz tests

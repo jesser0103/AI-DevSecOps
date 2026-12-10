@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ data.tenant }} · AI DevSecOps</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0d1117;
+        --panel: #161b22;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --danger: #f85149;
+        --warn: #d29922;
+        --ok: #3fb950;
+        --accent: #58a6ff;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif;
+      }
+      header {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        padding: 20px 28px;
+        border-bottom: 1px solid var(--border);
+      }
+      header h1 { margin: 0; font-size: 18px; }
+      header .meta { color: var(--muted); font-size: 12px; }
+      main { padding: 24px 28px 48px; max-width: 1200px; }
+      .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 14px 16px;
+      }
+      .card .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+      .card .value { font-size: 26px; font-weight: 600; margin-top: 4px; }
+      .card .value.danger { color: var(--danger); }
+      .card .value.ok { color: var(--ok); }
+      .card .value.warn { color: var(--warn); }
+      section { margin-top: 28px; }
+      section h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; }
+      table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+      th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); }
+      th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+      tr:last-child td { border-bottom: none; }
+      td.mono, .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+      .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); }
+      .pill.block { color: var(--danger); border-color: var(--danger); }
+      .pill.review { color: var(--warn); border-color: var(--warn); }
+      .pill.approve { color: var(--ok); border-color: var(--ok); }
+      .pill.muted { color: var(--muted); }
+      .empty { color: var(--muted); padding: 14px 12px; }
+      a { color: var(--accent); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      footer { margin-top: 36px; color: var(--muted); font-size: 11px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>{{ data.tenant }} <span class="meta">· security posture</span></h1>
+      <div class="meta">role: {{ role }} · generated {{ data.generated_at.strftime("%Y-%m-%d %H:%M UTC") }}</div>
+    </header>
+
+    <main>
+      <div class="cards">
+        <div class="card">
+          <div class="label">Repositories</div>
+          <div class="value">{{ data.repositories | length }}</div>
+        </div>
+        <div class="card">
+          <div class="label">Blocking findings</div>
+          <div class="value {{ 'danger' if data.blocking_findings else 'ok' }}">{{ data.blocking_findings | length }}</div>
+        </div>
+        <div class="card">
+          <div class="label">Expiring overrides (7d)</div>
+          <div class="value {{ 'warn' if data.expiring_overrides else 'ok' }}">{{ data.expiring_overrides | length }}</div>
+        </div>
+        <div class="card">
+          <div class="label">Evidence verified</div>
+          <div class="value ok">{{ data.evidence.verified }}</div>
+        </div>
+        <div class="card">
+          <div class="label">Evidence invalid</div>
+          <div class="value {{ 'danger' if data.evidence.invalid else '' }}">{{ data.evidence.invalid }}</div>
+        </div>
+        <div class="card">
+          <div class="label">LLM invocations</div>
+          <div class="value warn">{{ data.llm_invocations }}</div>
+        </div>
+        <div class="card">
+          <div class="label">Model drift</div>
+          <div class="value {{ 'danger' if data.model_drift else 'ok' }}">{{ 'detected' if data.model_drift else 'stable' }}</div>
+        </div>
+      </div>
+
+      <section>
+        <h2>Risk by repository</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Repository</th>
+              <th>Active</th>
+              <th>Blocking</th>
+              <th>Suppressed</th>
+              <th>Last commit</th>
+              <th>Decision</th>
+              <th>Evidence</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for repo in data.repositories %}
+            <tr>
+              <td>{{ repo.repository }}</td>
+              <td>{{ repo.total_findings }}</td>
+              <td class="{{ 'mono' if repo.blocking_findings }}">{{ repo.blocking_findings }}</td>
+              <td>{{ repo.suppressed_findings }}</td>
+              <td class="mono">{{ (repo.last_scan_commit or "—")[:12] }}</td>
+              <td>
+                {% if repo.last_scan_decision == "BLOCK" %}
+                <span class="pill block">BLOCK</span>
+                {% elif repo.last_scan_decision == "MANUAL_REVIEW" %}
+                <span class="pill review">MANUAL REVIEW</span>
+                {% elif repo.last_scan_decision == "APPROVE" %}
+                <span class="pill approve">APPROVE</span>
+                {% else %}
+                <span class="pill muted">no scans</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if repo.evidence_verified is none %}
+                <span class="pill muted">none</span>
+                {% elif repo.evidence_verified %}
+                <span class="pill approve">verified</span>
+                {% else %}
+                <span class="pill block">invalid</span>
+                {% endif %}
+              </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="7" class="empty">No repositories registered yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Open blocking findings</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Severity</th>
+              <th>Repository</th>
+              <th>Rule</th>
+              <th>Location</th>
+              <th>Commit</th>
+              <th>Receipt</th>
+              <th>Remediation</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for finding in data.blocking_findings %}
+            <tr>
+              <td><span class="pill {{ 'block' if finding.severity == 'CRITICAL' else 'review' }}">{{ finding.severity }}</span></td>
+              <td>{{ finding.repository }}</td>
+              <td class="mono">{{ finding.rule_id }}</td>
+              <td class="mono">{{ finding.file }}:{{ finding.line }}</td>
+              <td class="mono">{{ finding.commit_sha[:12] }}</td>
+              <td class="mono">{{ finding.receipt_id|string|truncate(13, True, '') if finding.receipt_id else "—" }}</td>
+              <td>{{ finding.remediation_status }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="7" class="empty">No unsuppressed HIGH/CRITICAL findings.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Model usage &amp; drift</h2>
+        <table>
+          <thead>
+            <tr><th>Model</th><th>Digest</th><th>Scans</th></tr>
+          </thead>
+          <tbody>
+            {% for model in data.models %}
+            <tr>
+              <td class="mono">{{ model.name }}</td>
+              <td class="mono">{{ (model.digest|string|truncate(20, True, '')) if model.digest else "—" }}</td>
+              <td>{{ model.scans }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="3" class="empty">No evidence recorded yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Overrides expiring this week</h2>
+        <table>
+          <thead>
+            <tr><th>Repository</th><th>Rule</th><th>Owner</th><th>Expires</th></tr>
+          </thead>
+          <tbody>
+            {% for override in data.expiring_overrides %}
+            <tr>
+              <td>{{ override.repository or "all repositories" }}</td>
+              <td class="mono">{{ override.rule_id }}</td>
+              <td>{{ override.owner }}</td>
+              <td class="mono">{{ override.expires_at.strftime("%Y-%m-%d") }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4" class="empty">No overrides expiring in the next seven days.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </section>
+
+      <footer>
+        Evidence is digest-backed and re-verified on this page. The database is the
+        queryable index; signed release receipts and attestations remain the
+        portable proof.
+      </footer>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,184 @@
+"""Pydantic request and response models for the service API."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_SUPPORTED_REMEDIATION = Literal["open", "in_progress", "fixed", "accepted"]
+
+
+class MeResponse(BaseModel):
+    subject: str
+    email: str | None = None
+
+
+class SessionRequest(BaseModel):
+    token: str = Field(min_length=10)
+
+
+class RepositoryCreate(BaseModel):
+    slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")
+    source_path: str = Field(min_length=1, max_length=1024)
+    default_branch: str = Field(default="main", min_length=1, max_length=120)
+
+
+class RepositoryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    slug: str
+    default_branch: str
+    created_at: datetime
+
+
+class ScanCreate(BaseModel):
+    commit_sha: str = Field(min_length=7, max_length=64, pattern=r"^[0-9a-fA-F]+$")
+
+    @field_validator("commit_sha")
+    @classmethod
+    def _lowercase(cls, value: str) -> str:
+        return value.lower()
+
+
+class ScanJobResponse(BaseModel):
+    id: uuid.UUID
+    repository: str
+    commit_sha: str
+    status: str
+    attempts: int
+    error: str | None = None
+    decision: str | None = None
+    evidence_id: uuid.UUID | None = None
+    evidence_verified: bool | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class FindingResponse(BaseModel):
+    id: uuid.UUID
+    repository: str
+    rule_id: str
+    severity: str
+    category: str
+    title: str
+    message: str
+    file: str
+    line: int
+    remediation: str
+    fingerprint: str
+    status: str
+    remediation_status: str
+    scan_job_id: uuid.UUID
+    commit_sha: str
+    receipt_id: uuid.UUID | None = None
+    created_at: datetime
+
+
+class FindingUpdate(BaseModel):
+    remediation_status: _SUPPORTED_REMEDIATION
+
+
+class OverrideCreate(BaseModel):
+    rule_id: str = Field(min_length=1, max_length=120)
+    file_pattern: str = Field(default="*", min_length=1, max_length=512)
+    owner: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=2000)
+    ticket: str = Field(min_length=1, max_length=120)
+    expires_at: datetime
+    repository: str | None = Field(default=None, max_length=120)
+
+    @field_validator("expires_at")
+    @classmethod
+    def _future_and_aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        if value <= datetime.now(UTC):
+            raise ValueError("expires_at must be in the future")
+        return value
+
+
+class OverrideResponse(BaseModel):
+    id: uuid.UUID
+    repository: str | None = None
+    rule_id: str
+    file_pattern: str
+    owner: str
+    reason: str
+    ticket: str
+    expires_at: datetime
+    created_by: str
+    created_at: datetime
+    revoked_at: datetime | None = None
+
+
+class VerifyResponse(BaseModel):
+    valid: bool
+    decision: str | None
+    errors: list[str] = Field(default_factory=list)
+
+
+class RepositoryRisk(BaseModel):
+    repository: str
+    total_findings: int
+    blocking_findings: int
+    suppressed_findings: int
+    last_scan_commit: str | None = None
+    last_scan_decision: str | None = None
+    evidence_verified: bool | None = None
+
+
+class BlockingFinding(BaseModel):
+    id: uuid.UUID
+    repository: str
+    rule_id: str
+    severity: str
+    title: str
+    file: str
+    line: int
+    commit_sha: str
+    receipt_id: uuid.UUID | None = None
+    remediation_status: str
+
+
+class ModelUsage(BaseModel):
+    name: str
+    digest: str | None = None
+    scans: int
+
+
+class ExpiringOverride(BaseModel):
+    id: uuid.UUID
+    repository: str | None = None
+    rule_id: str
+    owner: str
+    expires_at: datetime
+
+
+class EvidenceSummary(BaseModel):
+    verified: int
+    invalid: int
+
+
+class DashboardResponse(BaseModel):
+    tenant: str
+    generated_at: datetime
+    repositories: list[RepositoryRisk]
+    blocking_findings: list[BlockingFinding]
+    expiring_overrides: list[ExpiringOverride]
+    llm_invocations: int
+    models: list[ModelUsage]
+    model_drift: bool
+    evidence: EvidenceSummary
+
+
+class ErrorResponse(BaseModel):
+    detail: str
+
+
+def payload_response(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return evidence JSON unchanged for API responses."""
+    return payload

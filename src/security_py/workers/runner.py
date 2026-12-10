@@ -1,0 +1,255 @@
+"""Worker entry point and scan execution."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import socket
+import uuid
+from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
+
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
+from sqlalchemy import delete, or_, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from ..service.config import ServiceSettings
+from ..service.db import create_engine, create_session_factory
+from ..service.evidence import build_scan_evidence, verify_scan_evidence
+from ..service.models import Evidence, Finding, Override, Repository, ScanJob
+from ..service.queue import (
+    STATUS_SUCCEEDED,
+    claim_job,
+    recover_stale_jobs,
+    retry_or_fail,
+)
+from ..service.scanning import apply_overrides, scan_path
+from ..service.telemetry import configure_telemetry, sanitize_attributes
+
+logger = logging.getLogger(__name__)
+
+
+def _scanner_version() -> str:
+    try:
+        return package_version("security_py")
+    except PackageNotFoundError:
+        return "0.0.0"
+
+
+def default_worker_id() -> str:
+    """Return a stable-enough identifier for lock ownership."""
+    return f"{socket.gethostname()}-{os.getpid()}"
+
+
+class ScanWorker:
+    """Claims queued scans, runs the scanner, and stores findings and evidence."""
+
+    def __init__(self, settings: ServiceSettings, *, worker_id: str | None = None) -> None:
+        self._settings = settings
+        self._worker_id = worker_id or default_worker_id()
+        self._engine: AsyncEngine = create_engine(settings)
+        self._sessions: async_sessionmaker[AsyncSession] = create_session_factory(self._engine)
+        if settings.otel_enabled:
+            configure_telemetry(settings)
+        self._tracer = trace.get_tracer("security_py.worker")
+
+    @property
+    def worker_id(self) -> str:
+        return self._worker_id
+
+    async def close(self) -> None:
+        await self._engine.dispose()
+
+    async def run_once(self) -> bool:
+        """Recover stale jobs, claim one job, and process it.
+
+        Returns True when a job was claimed, False when the queue is empty.
+        """
+        async with self._sessions() as session:
+            await recover_stale_jobs(
+                session,
+                visibility_timeout_seconds=self._settings.worker_visibility_timeout_seconds,
+            )
+            job = await claim_job(
+                session,
+                worker_id=self._worker_id,
+                postgres=self._settings.is_postgres,
+            )
+            if job is None:
+                return False
+
+            job_id = job.id
+            try:
+                with self._tracer.start_as_current_span("scan.process") as span:
+                    span.set_attributes(
+                        sanitize_attributes(
+                            {
+                                "scan.job_id": str(job_id),
+                                "worker.id": self._worker_id,
+                                "scan.attempt": job.attempts,
+                            }
+                        )
+                    )
+                    try:
+                        await self._process(session, job_id)
+                    except Exception as exc:
+                        span.set_attribute("error.type", type(exc).__name__[:128])
+                        span.set_status(Status(StatusCode.ERROR, "scan failed"))
+                        raise
+                    span.set_status(Status(StatusCode.OK))
+            except Exception as exc:
+                await session.rollback()
+                logger.exception("Scan job %s failed", job_id)
+                await retry_or_fail(
+                    session,
+                    job_id,
+                    f"{type(exc).__name__}: {exc}",
+                )
+            return True
+
+    async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
+        """Poll until stopped, sleeping only when no work is available."""
+        logger.info("Worker %s started", self._worker_id)
+        while stop_event is None or not stop_event.is_set():
+            try:
+                processed = await self.run_once()
+            except Exception:
+                logger.exception("Worker loop error")
+                processed = False
+            if not processed:
+                try:
+                    if stop_event is None:
+                        await asyncio.sleep(self._settings.worker_poll_seconds)
+                    else:
+                        await asyncio.wait_for(
+                            stop_event.wait(), timeout=self._settings.worker_poll_seconds
+                        )
+                except TimeoutError:
+                    pass
+        logger.info("Worker %s stopped", self._worker_id)
+
+    async def _process(self, session: AsyncSession, job_id: uuid.UUID) -> None:
+        job = await session.get(ScanJob, job_id)
+        if job is None:
+            return
+
+        existing = await session.scalar(select(Evidence).where(Evidence.scan_job_id == job.id))
+        if existing is not None:
+            # A retry after a partial failure must not create a second evidence row.
+            job.status = STATUS_SUCCEEDED
+            job.error = None
+            job.locked_at = None
+            job.locked_by = None
+            job.updated_at = datetime.now(UTC)
+            await session.commit()
+            return
+
+        repository = await session.get(Repository, job.repository_id)
+        if repository is None or repository.tenant_id != job.tenant_id:
+            raise RuntimeError("Scan job references a repository outside its tenant")
+
+        root = self._settings.resolve_scan_path(repository.source_path)
+        outcome = await asyncio.to_thread(
+            scan_path,
+            root,
+            max_file_bytes=self._settings.max_source_file_bytes,
+        )
+
+        now = datetime.now(UTC)
+        overrides = await self._active_overrides(session, job=job, now=now)
+        findings, applied = apply_overrides(outcome.findings, overrides)
+
+        evidence_payload = build_scan_evidence(
+            tenant_id=str(job.tenant_id),
+            repository=repository.slug,
+            commit_sha=job.commit_sha,
+            scan_job_id=str(job.id),
+            source_tree_digest=outcome.source_tree_digest,
+            findings=findings,
+            sarif=outcome.sarif,
+            overrides=applied,
+            scanner_version=_scanner_version(),
+        )
+        verification = verify_scan_evidence(evidence_payload)
+        if not verification.valid:
+            raise RuntimeError(
+                "Generated evidence failed self-verification: " + "; ".join(verification.errors)
+            )
+
+        # Replace any findings left by an earlier attempt, then insert this snapshot.
+        await session.execute(delete(Finding).where(Finding.scan_job_id == job.id))
+        for finding in findings:
+            session.add(
+                Finding(
+                    tenant_id=job.tenant_id,
+                    repository_id=job.repository_id,
+                    scan_job_id=job.id,
+                    rule_id=str(finding["rule_id"]),
+                    severity=str(finding["severity"]),
+                    category=str(finding["category"]),
+                    title=str(finding["title"]),
+                    message=str(finding["message"]),
+                    file_path=str(finding["file"]),
+                    line=int(finding["line"]),
+                    remediation=str(finding["remediation"]),
+                    fingerprint=str(finding["fingerprint"]),
+                    status=str(finding.get("status", "open")),
+                    remediation_status="open",
+                )
+            )
+
+        session.add(
+            Evidence(
+                tenant_id=job.tenant_id,
+                repository_id=job.repository_id,
+                scan_job_id=job.id,
+                commit_sha=job.commit_sha,
+                decision=str(evidence_payload["decision"]),
+                receipt_digest=str(evidence_payload["receipt_digest"]),
+                payload=evidence_payload,
+            )
+        )
+        job.status = STATUS_SUCCEEDED
+        job.error = None
+        job.locked_at = None
+        job.locked_by = None
+        job.updated_at = now
+        await session.commit()
+
+    async def _active_overrides(
+        self,
+        session: AsyncSession,
+        *,
+        job: ScanJob,
+        now: datetime,
+    ) -> list[dict[str, object]]:
+        rows = (
+            await session.scalars(
+                select(Override).where(
+                    Override.tenant_id == job.tenant_id,
+                    Override.revoked_at.is_(None),
+                    Override.expires_at > now,
+                    or_(
+                        Override.repository_id.is_(None),
+                        Override.repository_id == job.repository_id,
+                    ),
+                )
+            )
+        ).all()
+        return [
+            {
+                "rule_id": row.rule_id,
+                "file_pattern": row.file_pattern,
+                "owner": row.owner,
+                "reason": row.reason,
+                "ticket": row.ticket,
+                "expires_at": row.expires_at.isoformat(),
+            }
+            for row in rows
+        ]
+
+
+__all__ = ["ScanWorker", "default_worker_id"]
