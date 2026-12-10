@@ -39,6 +39,7 @@ dev = [
 ]
 service = [
     "aiosqlite>=0.20.0",
+    "alembic>=1.13.0",
     "asyncpg>=0.29.0",
     "fastapi>=0.115.0",
     "jinja2>=3.1.0",
@@ -58,7 +59,12 @@ security-worker = "security_py.workers.__main__:main"
 security-admin = "security_py.service.__main__:main"
 
 [tool.setuptools.package-data]
-security_py = ["api/templates/*.html"]
+security_py = [
+    "api/templates/*.html",
+    "migrations/*.py",
+    "migrations/*.mako",
+    "migrations/versions/*.py",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

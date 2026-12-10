@@ -12,7 +12,6 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from .config import ServiceSettings
-from .models import Base
 
 
 def create_engine(settings: ServiceSettings) -> AsyncEngine:
@@ -26,19 +25,3 @@ def create_engine(settings: ServiceSettings) -> AsyncEngine:
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
     """Create a session factory with explicit commit control."""
     return async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-
-
-async def create_schema(engine: AsyncEngine) -> None:
-    """Create the Phase 4 schema.
-
-    This is the local/bootstrap path. Deployment introduces versioned migrations
-    with the Docker and Kubernetes work in Phase 5.
-    """
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-
-
-async def drop_schema(engine: AsyncEngine) -> None:
-    """Drop all service tables (test helper)."""
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.drop_all)

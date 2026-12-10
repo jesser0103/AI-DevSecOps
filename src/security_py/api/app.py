@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -13,8 +14,9 @@ from fastapi import FastAPI, HTTPException, Request, status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from ..service.bootstrap import run_migrations
 from ..service.config import ServiceSettings
-from ..service.db import create_engine, create_schema, create_session_factory
+from ..service.db import create_engine, create_session_factory
 from ..service.telemetry import configure_telemetry
 from .routes import page_router, router
 
@@ -41,7 +43,7 @@ def create_app(settings: ServiceSettings | None = None) -> FastAPI:
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         engine = create_engine(resolved)
         if resolved.auto_create_schema:
-            await create_schema(engine)
+            await asyncio.to_thread(run_migrations, resolved)
         application.state.settings = resolved
         application.state.engine = engine
         application.state.session_factory = create_session_factory(engine)

@@ -3,6 +3,7 @@
 Examples::
 
     python -m security_py.service init-db
+    python -m security_py.service migrate
     python -m security_py.service create-tenant --slug acme --name Acme --admin-subject alice
     python -m security_py.service add-member --tenant acme --subject bob --role reviewer
 
@@ -22,7 +23,7 @@ from .rbac import Role
 
 async def _dispatch(args: argparse.Namespace) -> None:
     settings = ServiceSettings.from_env()
-    if args.command == "init-db":
+    if args.command in {"init-db", "migrate"}:
         await init_db(settings)
         print("Database schema is ready.")
     elif args.command == "create-tenant":
@@ -47,7 +48,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="AI DevSecOps service administration")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser("init-db", help="Create the service schema")
+    subparsers.add_parser("init-db", help="Create or upgrade the service schema")
+    subparsers.add_parser("migrate", help="Apply pending database migrations")
 
     tenant_parser = subparsers.add_parser("create-tenant", help="Create a tenant")
     tenant_parser.add_argument("--slug", required=True)

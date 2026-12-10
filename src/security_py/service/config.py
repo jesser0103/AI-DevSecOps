@@ -116,7 +116,7 @@ class ServiceSettings:
             jwt_audience=_env("JWT_AUDIENCE"),
             jwt_algorithms=_env_tuple("JWT_ALGORITHMS"),
             scan_root=scan_root,
-            auto_create_schema=_env_bool("AUTO_CREATE_SCHEMA", True),
+            auto_create_schema=_env_bool("AUTO_CREATE_SCHEMA", False),
             session_cookie_name=_env("SESSION_COOKIE_NAME", "security_session")
             or "security_session",
             session_cookie_secure=_env_bool("SESSION_COOKIE_SECURE", True),

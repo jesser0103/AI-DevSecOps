@@ -29,7 +29,7 @@ and service evidence uses the same canonical digest helpers as release receipts.
 |-----------|-------------|----------------|
 | API | `security-service` | OpenAPI, JWT auth, tenant RBAC, queue submission, findings, overrides, evidence, dashboard |
 | Worker | `security-worker` | Claims queued jobs, scans a registered checkout, applies active overrides, stores findings and evidence |
-| Admin CLI | `security-admin` / `python -m security_py.service` | Schema bootstrap, tenant creation, membership management |
+| Admin CLI | `security-admin` / `python -m security_py.service` | Schema migrations, tenant creation, membership management |
 | Dashboard | `GET /dashboard/{tenant}` | Server-rendered HTML for risk, blocking findings, expiring overrides, evidence health |
 
 The API and worker are separate processes. Scale workers horizontally; each job
@@ -70,6 +70,19 @@ Local browser sessions over plain HTTP also need
 `SECURITY_SERVICE_SESSION_COOKIE_SECURE=false`. Keep the cookie `Secure` in
 production.
 
+## Database migrations
+
+Alembic revisions are packaged under `security_py/migrations`. Apply them with:
+
+```bash
+security-admin migrate        # or: security-admin init-db
+```
+
+`AUTO_CREATE_SCHEMA=true` runs the same migrations at API startup and is a
+development convenience. Production deployments should migrate as a separate
+step, keep `AUTO_CREATE_SCHEMA=false`, and back up the database first.
+`alembic check` verifies that the models and migration history agree.
+
 ## Configuration
 
 All variables use the `SECURITY_SERVICE_` prefix.
@@ -83,7 +96,7 @@ All variables use the `SECURITY_SERVICE_` prefix.
 | `JWT_AUDIENCE` | — | Optional `aud` check |
 | `JWT_ALGORITHMS` | inferred | Comma-separated allowlist; defaults to `HS256` for a shared secret, `RS256` for JWKS |
 | `SCAN_ROOT` | `.` | Every repository path must resolve inside this directory |
-| `AUTO_CREATE_SCHEMA` | `true` (env) | Runs `create_all` on API startup; set `false` once migrations exist |
+| `AUTO_CREATE_SCHEMA` | `false` | Applies pending Alembic migrations on API startup. Prefer `security-admin migrate` before deployment |
 | `SESSION_COOKIE_NAME` | `security_session` | Dashboard cookie name |
 | `SESSION_COOKIE_SECURE` | `true` | Set `false` only for local HTTP |
 | `WORKER_POLL_SECONDS` | `2.0` | Idle poll interval |
@@ -261,9 +274,8 @@ container.
 
 ## Phase 4 limitations
 
-- Schema bootstrap uses SQLAlchemy `create_all`, not versioned migrations.
-  Migrations are a Phase 5 concern; set `AUTO_CREATE_SCHEMA=false` only after
-  migrations exist.
+- Migrations are applied with `security-admin migrate` (or `init-db`); there is
+  no automatic rollback in production. Take a database backup before upgrading.
 - The dashboard cookie carries the original JWT. There is no server-side session
   revocation beyond token expiry.
 - Workers trust checkouts already present under `SCAN_ROOT`; cloning and
