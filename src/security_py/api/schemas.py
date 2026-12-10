@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _SUPPORTED_REMEDIATION = Literal["open", "in_progress", "fixed", "accepted"]
 
@@ -22,8 +22,15 @@ class SessionRequest(BaseModel):
 
 class RepositoryCreate(BaseModel):
     slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")
-    source_path: str = Field(min_length=1, max_length=1024)
+    source_path: str | None = Field(default=None, min_length=1, max_length=1024)
+    clone_url: str | None = Field(default=None, min_length=1, max_length=2048)
     default_branch: str = Field(default="main", min_length=1, max_length=120)
+
+    @model_validator(mode="after")
+    def _exactly_one_source(self) -> RepositoryCreate:
+        if (self.source_path is None) == (self.clone_url is None):
+            raise ValueError("Configure exactly one of source_path or clone_url")
+        return self
 
 
 class RepositoryResponse(BaseModel):

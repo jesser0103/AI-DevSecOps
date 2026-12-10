@@ -123,6 +123,7 @@ export SECURITY_SERVICE_DATABASE_URL=postgresql+asyncpg://aida:aida-test@127.0.0
 export SECURITY_SERVICE_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
 export SECURITY_SERVICE_SCAN_ROOT=/srv/checkouts
 export SECURITY_SERVICE_ARTIFACT_ROOT=/srv/aida-artifacts
+export SECURITY_SERVICE_WORKSPACE_ROOT=/srv/aida-workspaces
 
 # Bootstrap tenant and run API + worker
 uv run security-admin init-db
@@ -132,7 +133,10 @@ uv run security-worker
 ```
 
 OpenAPI is at `http://127.0.0.1:8080/docs`; the dashboard is at
-`http://127.0.0.1:8080/dashboard/acme`. See
+`http://127.0.0.1:8080/dashboard/acme`. Repositories can use an existing
+`source_path` or a `clone_url`; workers clone each queued commit into a
+temporary workspace. For untrusted repositories set `SANDBOX_BACKEND=docker`
+and point `SANDBOX_IMAGE` at a pinned scanner image. See
 [`docs/phase4-service.md`](docs/phase4-service.md) for RBAC, queue recovery,
 evidence verification, telemetry redaction, and deployment details.
 

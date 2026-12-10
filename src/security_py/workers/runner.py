@@ -33,8 +33,10 @@ from ..service.queue import (
     recover_stale_jobs,
     retry_or_fail,
 )
-from ..service.scanning import apply_overrides, scan_path
+from ..service.sandbox import Sandbox, create_sandbox
+from ..service.scanning import apply_overrides
 from ..service.telemetry import configure_telemetry, sanitize_attributes
+from ..service.workspace import prepare_workspace
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,7 @@ class ScanWorker:
         self._engine: AsyncEngine = create_engine(settings)
         self._sessions: async_sessionmaker[AsyncSession] = create_session_factory(self._engine)
         self._artifacts: ArtifactStore = create_artifact_store(settings)
+        self._sandbox: Sandbox = create_sandbox(settings)
         if settings.otel_enabled:
             configure_telemetry(settings)
         self._tracer = trace.get_tracer("security_py.worker")
@@ -159,12 +162,17 @@ class ScanWorker:
         if repository is None or repository.tenant_id != job.tenant_id:
             raise RuntimeError("Scan job references a repository outside its tenant")
 
-        root = self._settings.resolve_scan_path(repository.source_path)
-        outcome = await asyncio.to_thread(
-            scan_path,
-            root,
-            max_file_bytes=self._settings.max_source_file_bytes,
+        workspace = await prepare_workspace(
+            self._settings,
+            tenant_id=job.tenant_id,
+            scan_job_id=job.id,
+            repository=repository,
+            commit_sha=job.commit_sha,
         )
+        try:
+            outcome = await self._sandbox.scan(workspace.root)
+        finally:
+            await workspace.aclose()
 
         now = datetime.now(UTC)
         overrides = await self._active_overrides(session, job=job, now=now)

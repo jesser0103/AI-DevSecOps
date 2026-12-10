@@ -86,6 +86,16 @@ class ServiceSettings:
     s3_endpoint_url: str | None = None
     s3_region: str | None = None
     max_artifact_bytes: int = 25_000_000
+    workspace_root: Path = Path("workspaces")
+    allow_local_git: bool = False
+    allow_insecure_git: bool = False
+    git_timeout_seconds: int = 120
+    sandbox_backend: str = "process"
+    sandbox_image: str | None = None
+    sandbox_timeout_seconds: int = 300
+    sandbox_memory_mb: int = 512
+    sandbox_cpus: float = 1.0
+    sandbox_max_output_bytes: int = 50_000_000
 
     @property
     def normalized_database_url(self) -> str:
@@ -142,6 +152,16 @@ class ServiceSettings:
             s3_endpoint_url=_env("S3_ENDPOINT_URL"),
             s3_region=_env("S3_REGION"),
             max_artifact_bytes=_env_int("MAX_ARTIFACT_BYTES", 25_000_000),
+            workspace_root=Path(_env("WORKSPACE_ROOT", "workspaces") or "workspaces").expanduser(),
+            allow_local_git=_env_bool("ALLOW_LOCAL_GIT", False),
+            allow_insecure_git=_env_bool("ALLOW_INSECURE_GIT", False),
+            git_timeout_seconds=_env_int("GIT_TIMEOUT_SECONDS", 120),
+            sandbox_backend=(_env("SANDBOX_BACKEND", "process") or "process").lower(),
+            sandbox_image=_env("SANDBOX_IMAGE"),
+            sandbox_timeout_seconds=_env_int("SANDBOX_TIMEOUT_SECONDS", 300),
+            sandbox_memory_mb=_env_int("SANDBOX_MEMORY_MB", 512),
+            sandbox_cpus=_env_float("SANDBOX_CPUS", 1.0),
+            sandbox_max_output_bytes=_env_int("SANDBOX_MAX_OUTPUT_BYTES", 50_000_000),
         )
         settings.validate()
         return settings
@@ -175,6 +195,20 @@ class ServiceSettings:
             raise ConfigurationError("S3_BUCKET is required when ARTIFACT_BACKEND=s3")
         if self.max_artifact_bytes <= 0:
             raise ConfigurationError("MAX_ARTIFACT_BYTES must be positive")
+        if self.git_timeout_seconds <= 0:
+            raise ConfigurationError("GIT_TIMEOUT_SECONDS must be positive")
+        if self.sandbox_backend not in {"process", "docker"}:
+            raise ConfigurationError("SANDBOX_BACKEND must be 'process' or 'docker'")
+        if self.sandbox_backend == "docker" and not self.sandbox_image:
+            raise ConfigurationError("SANDBOX_IMAGE is required when SANDBOX_BACKEND=docker")
+        if self.sandbox_timeout_seconds <= 0:
+            raise ConfigurationError("SANDBOX_TIMEOUT_SECONDS must be positive")
+        if self.sandbox_memory_mb <= 0:
+            raise ConfigurationError("SANDBOX_MEMORY_MB must be positive")
+        if self.sandbox_cpus <= 0:
+            raise ConfigurationError("SANDBOX_CPUS must be positive")
+        if self.sandbox_max_output_bytes <= 0:
+            raise ConfigurationError("SANDBOX_MAX_OUTPUT_BYTES must be positive")
 
     def resolve_scan_path(self, source_path: str) -> Path:
         """Resolve a repository path and require it to stay under ``scan_root``."""

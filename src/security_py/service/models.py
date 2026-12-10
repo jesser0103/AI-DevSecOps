@@ -74,7 +74,8 @@ class Repository(Base):
         Uuid(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True
     )
     slug: Mapped[str] = mapped_column(String(120))
-    source_path: Mapped[str] = mapped_column(String(1024))
+    source_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    clone_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     default_branch: Mapped[str] = mapped_column(String(120), default="main")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False

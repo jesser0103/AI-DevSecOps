@@ -26,6 +26,7 @@ from ..service.evidence import verify_scan_evidence
 from ..service.models import Artifact, Evidence, Finding, Override, Repository, ScanJob, utcnow
 from ..service.queue import enqueue_scan
 from ..service.rbac import Permission
+from ..service.workspace import InvalidCloneUrlError, validate_clone_url
 from .deps import (
     ArtifactStoreDep,
     DashboardPrincipalDep,
@@ -128,12 +129,27 @@ async def create_repository(
     session: SessionDep,
     access: RepositoryManage,
 ) -> Repository:
-    try:
-        resolved = settings.resolve_scan_path(payload.source_path)
-    except (ScanPathError, FileNotFoundError, OSError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
-        ) from exc
+    source_path: str | None = None
+    clone_url: str | None = None
+    if payload.source_path is not None:
+        try:
+            source_path = str(settings.resolve_scan_path(payload.source_path))
+        except (ScanPathError, FileNotFoundError, OSError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+            ) from exc
+    else:
+        assert payload.clone_url is not None
+        try:
+            clone_url = validate_clone_url(
+                payload.clone_url,
+                allow_local=settings.allow_local_git,
+                allow_insecure=settings.allow_insecure_git,
+            )
+        except InvalidCloneUrlError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+            ) from exc
 
     existing = await session.scalar(
         select(Repository).where(
@@ -149,7 +165,8 @@ async def create_repository(
     repository = Repository(
         tenant_id=access.tenant.id,
         slug=payload.slug,
-        source_path=str(resolved),
+        source_path=source_path,
+        clone_url=clone_url,
         default_branch=payload.default_branch,
     )
     session.add(repository)

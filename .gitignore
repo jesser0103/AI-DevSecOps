@@ -148,6 +148,7 @@ security_audit.log
 
 # Local service artifact storage (SARIF/SBOM blobs)
 artifacts/
+workspaces/
 
 # Supply-chain evidence generated locally or in CI
 requirements-audit.txt

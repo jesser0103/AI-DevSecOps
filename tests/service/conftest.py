@@ -137,6 +137,8 @@ async def service(tmp_path: Path) -> AsyncIterator[ServiceContext]:
         artifact_backend="filesystem",
         artifact_root=tmp_path / "artifacts",
         max_artifact_bytes=1_000_000,
+        workspace_root=tmp_path / "workspaces",
+        allow_local_git=True,
     )
     app = create_app(settings)
 

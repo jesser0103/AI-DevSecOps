@@ -74,6 +74,7 @@ export SECURITY_SERVICE_DATABASE_URL=postgresql+asyncpg://aida:aida-test@127.0.0
 export SECURITY_SERVICE_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
 export SECURITY_SERVICE_SCAN_ROOT=/srv/checkouts
 export SECURITY_SERVICE_ARTIFACT_ROOT=/srv/aida-artifacts
+export SECURITY_SERVICE_WORKSPACE_ROOT=/srv/aida-workspaces
 
 security-admin init-db
 security-admin create-tenant --slug acme --name "Acme" --admin-subject alice
@@ -82,7 +83,9 @@ security-worker
 ```
 
 The API serves OpenAPI at `/docs`, tenant JSON under `/api/v1`, and a dashboard at
-`/dashboard/{tenant}`. See [`docs/phase4-service.md`](../../docs/phase4-service.md)
+`/dashboard/{tenant}`. Repositories can be registered with a local `source_path`
+or a `clone_url`; set `SANDBOX_BACKEND=docker` with a pinned `SANDBOX_IMAGE` for
+untrusted checkouts. See [`docs/phase4-service.md`](../../docs/phase4-service.md)
 for authentication, RBAC, queue semantics, evidence verification, and telemetry
 redaction.
 

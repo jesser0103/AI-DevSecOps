@@ -318,8 +318,9 @@ Phase 4 is implemented in `src/security_py/service`, `src/security_py/api`, and
 The API and worker are separate processes, PostgreSQL claims use
 `FOR UPDATE SKIP LOCKED`, and evidence is re-verified against stored findings.
 Schema changes are versioned Alembic migrations, SARIF/SBOM blobs are stored in a
-filesystem or S3-compatible artifact store, and CI runs the service suite in a
-dedicated PostgreSQL job.
+filesystem or S3-compatible artifact store, workers clone queued commits into
+temporary workspaces, and an optional Docker sandbox provides per-job isolation.
+CI runs the service suite in a dedicated PostgreSQL job.
 
 ## Phase 5 — Containerize, Then Deploy to Kubernetes
 

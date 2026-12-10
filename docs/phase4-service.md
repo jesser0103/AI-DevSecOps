@@ -55,6 +55,7 @@ export SECURITY_SERVICE_JWT_SECRET="$(python -c 'import secrets; print(secrets.t
 export SECURITY_SERVICE_JWT_ISSUER=https://issuer.example
 export SECURITY_SERVICE_SCAN_ROOT=/srv/checkouts
 export SECURITY_SERVICE_ARTIFACT_ROOT=/srv/aida-artifacts
+export SECURITY_SERVICE_WORKSPACE_ROOT=/srv/aida-workspaces
 export SECURITY_SERVICE_AUTO_CREATE_SCHEMA=true
 
 # 3. Install and bootstrap
@@ -115,6 +116,46 @@ files are rejected. The filesystem backend resolves every key under
 `ARTIFACT_ROOT` and refuses path traversal. Artifact retention and deletion are
 part of the operational-hardening work, not the scan path.
 
+## Repository sources and worker isolation
+
+A repository is registered with exactly one source:
+
+- `source_path` points at an existing checkout under `SCAN_ROOT` (development
+  and CI fixtures);
+- `clone_url` tells the worker to clone the repository for each job.
+
+Clone URLs must use `https://`, `ssh://`, or scp-like `git@host:path` syntax.
+Embedded credentials, queries, fragments, and option-like values are rejected.
+Enable `ALLOW_INSECURE_GIT=true` only for trusted plain-HTTP servers, and
+`ALLOW_LOCAL_GIT=true` only for local development.
+
+The worker checks out the queued commit below
+`WORKSPACE_ROOT/<tenant>/<job>/repo`, verifies `HEAD`, scans it, and removes the
+checkout afterwards. Read-only git objects are handled during cleanup on
+Windows. A failed clone is cleaned up before the job is retried.
+
+`SANDBOX_BACKEND=process` runs the scanner in a worker thread. Use
+`SANDBOX_BACKEND=docker` for untrusted repositories. The Docker backend runs the
+scanner image with:
+
+- no network (`--network none`);
+- a read-only workspace mount;
+- a read-only container filesystem and a small `noexec` `/tmp`;
+- `--cap-drop ALL`, `no-new-privileges`, and a numeric non-root user;
+- memory, CPU, and PID limits;
+- a wall-clock timeout and bounded output.
+
+The worker validates the container JSON and re-derives the decision from
+findings before writing evidence. Stderr is deliberately discarded because it
+can contain source snippets or paths. The scanner image must already be present
+on the worker (`--pull never`). Build a local image with:
+
+```bash
+docker build -f docker/scanner.Dockerfile -t aida-scanner:local .
+```
+
+Pin the image by digest and add SBOM/provenance steps in Phase 5.
+
 ## Configuration
 
 All variables use the `SECURITY_SERVICE_` prefix.
@@ -145,6 +186,16 @@ All variables use the `SECURITY_SERVICE_` prefix.
 | `S3_ENDPOINT_URL` | AWS default | Set for MinIO and other S3-compatible services |
 | `S3_REGION` | boto3 default | Bucket region |
 | `MAX_ARTIFACT_BYTES` | `25000000` | Maximum SBOM upload size |
+| `WORKSPACE_ROOT` | `workspaces` | Parent directory for per-job clones; cleaned after each job |
+| `ALLOW_LOCAL_GIT` | `false` | Allow `file://` and absolute-path clones (development only) |
+| `ALLOW_INSECURE_GIT` | `false` | Allow plain `http://` and `git://` clone URLs |
+| `GIT_TIMEOUT_SECONDS` | `120` | Clone and checkout timeout |
+| `SANDBOX_BACKEND` | `process` | `process` for trusted checkouts or `docker` for isolation |
+| `SANDBOX_IMAGE` | — | Required for Docker; pin by digest |
+| `SANDBOX_TIMEOUT_SECONDS` | `300` | Container scan timeout |
+| `SANDBOX_MEMORY_MB` | `512` | Container memory limit |
+| `SANDBOX_CPUS` | `1.0` | Container CPU limit |
+| `SANDBOX_MAX_OUTPUT_BYTES` | `50000000` | Reject larger container output |
 
 `SCAN_ROOT` is a hard boundary: repository creation and worker execution both
 reject paths that escape it, including symlink-resolved paths.
@@ -215,7 +266,8 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/auth/session \
 | `GET` | `/api/v1/tenants/{tenant}/dashboard` | `dashboard:read` |
 | `GET` | `/dashboard/{tenant}` | `dashboard:read` (cookie or bearer) |
 
-OpenAPI is served at `/docs` and `/openapi.json`.
+OpenAPI is served at `/docs` and `/openapi.json`. Repository creation accepts
+exactly one of `source_path` or `clone_url`.
 
 ### Idempotent scan submission
 
@@ -239,8 +291,10 @@ with `200` instead of creating another scan; a newly created job returns `201`.
 - A job that already has evidence is treated as succeeded, so redelivery after a
   partial failure cannot create a second evidence row. Findings from the current
   attempt are replaced within the same transaction.
-- Scanning runs in a thread (`asyncio.to_thread`) so the event loop stays
-  responsive. Isolation is process-level, not a per-job container yet.
+- Scanning uses the configured sandbox: an in-process thread for trusted
+  checkouts or a locked-down container for untrusted repositories.
+- Cloned checkouts are job-scoped temporary directories and are removed after
+  the attempt, including failed clones.
 
 ## Service evidence
 
@@ -311,8 +365,8 @@ uv run pytest tests/service -v
 The suite covers tenant isolation, RBAC boundaries, path confinement, the full
 queued-scan path, idempotent redelivery, stale-lock recovery, retry exhaustion,
 override lifecycle and expiry, dashboard aggregation, evidence tampering,
-artifact storage/download, SBOM upload, digest verification, and telemetry
-redaction.
+artifact storage/download, SBOM upload, digest verification, repository cloning,
+workspace cleanup, Docker command hardening, and telemetry redaction.
 
 CI runs the same tests in a dedicated `service` job with a PostgreSQL 16 service
 container.
@@ -323,8 +377,11 @@ container.
   no automatic rollback in production. Take a database backup before upgrading.
 - The dashboard cookie carries the original JWT. There is no server-side session
   revocation beyond token expiry.
-- Workers trust checkouts already present under `SCAN_ROOT`; cloning and
-  per-job sandboxing are out of scope.
+- The `process` sandbox is not a security boundary. Use `SANDBOX_BACKEND=docker`
+  with a pinned scanner image for untrusted repositories. Submodules are not
+  fetched.
+- The scanner image and its SBOM/provenance are built in Phase 5; the worker
+  never pulls an image implicitly.
 - Artifact retention, deletion, and lifecycle policies are not automated yet.
   Back up `ARTIFACT_ROOT` or the S3 bucket together with PostgreSQL.
 - Service evidence is a queryable operational proof, not a signature. Release
