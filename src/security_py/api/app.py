@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request, status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from ..service.artifacts import create_artifact_store
 from ..service.bootstrap import run_migrations
 from ..service.config import ServiceSettings
 from ..service.db import create_engine, create_session_factory
@@ -47,6 +48,7 @@ def create_app(settings: ServiceSettings | None = None) -> FastAPI:
         application.state.settings = resolved
         application.state.engine = engine
         application.state.session_factory = create_session_factory(engine)
+        application.state.artifact_store = create_artifact_store(resolved)
 
         provider = configure_telemetry(resolved)
         if provider is not None:

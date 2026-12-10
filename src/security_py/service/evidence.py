@@ -21,6 +21,7 @@ from typing import Any
 
 from ..receipts.receipt import compute_receipt_digest
 from ..types.violations import Severity
+from .artifacts import ARTIFACT_KINDS
 
 EVIDENCE_SCHEMA_VERSION = "scan-evidence/1.0"
 ALLOWED_DECISIONS = frozenset({"APPROVE", "MANUAL_REVIEW", "BLOCK"})
@@ -74,6 +75,7 @@ def build_scan_evidence(
     sarif: Mapping[str, Any],
     overrides: Sequence[Mapping[str, Any]],
     scanner_version: str,
+    artifacts: Sequence[Mapping[str, Any]] = (),
     created_at: datetime | None = None,
 ) -> dict[str, Any]:
     """Build the immutable evidence document for one queued scan."""
@@ -100,6 +102,7 @@ def build_scan_evidence(
         "findings": [dict(finding) for finding in findings],
         "findings_digest": canonical_digest([dict(finding) for finding in findings]),
         "sarif_digest": canonical_digest(dict(sarif)),
+        "artifacts": [dict(artifact) for artifact in artifacts],
         "decision": decision,
         "overrides": [dict(override) for override in overrides],
         "created_at": timestamp,
@@ -172,6 +175,38 @@ def verify_scan_evidence(
             [dict(item) for item in expected_findings]
         ) != canonical_digest([dict(item) for item in findings]):
             errors.append("Evidence findings do not match the stored findings")
+
+    artifacts_value = payload.get("artifacts", [])
+    if not isinstance(artifacts_value, list):
+        errors.append("artifacts must be a list")
+    else:
+        sarif_artifact_digests: set[str] = set()
+        for index, artifact in enumerate(artifacts_value):
+            if not isinstance(artifact, Mapping):
+                errors.append(f"artifacts[{index}] must be an object")
+                continue
+            kind = artifact.get("kind")
+            if kind not in ARTIFACT_KINDS:
+                errors.append(f"artifacts[{index}] has an unsupported kind: {kind!r}")
+            media_type = artifact.get("media_type")
+            if not isinstance(media_type, str) or not media_type:
+                errors.append(f"artifacts[{index}].media_type must be a non-empty string")
+            digest = artifact.get("digest")
+            if not isinstance(digest, str) or not digest.startswith("sha256:"):
+                errors.append(f"artifacts[{index}].digest must be a sha256 digest")
+            else:
+                digest_hex = digest.removeprefix("sha256:")
+                if len(digest_hex) != 64 or any(
+                    character not in "0123456789abcdef" for character in digest_hex
+                ):
+                    errors.append(f"artifacts[{index}].digest is not a valid SHA-256 value")
+                elif kind == "sarif":
+                    sarif_artifact_digests.add(digest)
+            size_bytes = artifact.get("size_bytes")
+            if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes < 0:
+                errors.append(f"artifacts[{index}].size_bytes must be a non-negative integer")
+        if sarif_artifact_digests and payload.get("sarif_digest") not in sarif_artifact_digests:
+            errors.append("sarif_digest does not match the stored SARIF artifact")
 
     expected_decision = derive_decision(findings)
     if payload.get("decision") != expected_decision:

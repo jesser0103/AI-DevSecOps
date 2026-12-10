@@ -79,6 +79,13 @@ class ServiceSettings:
     otel_enabled: bool = False
     otel_service_name: str = "ai-devsecops-service"
     otel_exporter_endpoint: str | None = None
+    artifact_backend: str = "filesystem"
+    artifact_root: Path = Path("artifacts")
+    s3_bucket: str | None = None
+    s3_prefix: str = ""
+    s3_endpoint_url: str | None = None
+    s3_region: str | None = None
+    max_artifact_bytes: int = 25_000_000
 
     @property
     def normalized_database_url(self) -> str:
@@ -128,6 +135,13 @@ class ServiceSettings:
             otel_service_name=_env("OTEL_SERVICE_NAME", "ai-devsecops-service")
             or "ai-devsecops-service",
             otel_exporter_endpoint=_env("OTEL_EXPORTER_ENDPOINT"),
+            artifact_backend=(_env("ARTIFACT_BACKEND", "filesystem") or "filesystem").lower(),
+            artifact_root=Path(_env("ARTIFACT_ROOT", "artifacts") or "artifacts").expanduser(),
+            s3_bucket=_env("S3_BUCKET"),
+            s3_prefix=_env("S3_PREFIX", "") or "",
+            s3_endpoint_url=_env("S3_ENDPOINT_URL"),
+            s3_region=_env("S3_REGION"),
+            max_artifact_bytes=_env_int("MAX_ARTIFACT_BYTES", 25_000_000),
         )
         settings.validate()
         return settings
@@ -155,6 +169,12 @@ class ServiceSettings:
             raise ConfigurationError("WORKER_VISIBILITY_TIMEOUT_SECONDS must be positive")
         if self.worker_max_attempts <= 0:
             raise ConfigurationError("WORKER_MAX_ATTEMPTS must be positive")
+        if self.artifact_backend not in {"filesystem", "s3"}:
+            raise ConfigurationError("ARTIFACT_BACKEND must be 'filesystem' or 's3'")
+        if self.artifact_backend == "s3" and not self.s3_bucket:
+            raise ConfigurationError("S3_BUCKET is required when ARTIFACT_BACKEND=s3")
+        if self.max_artifact_bytes <= 0:
+            raise ConfigurationError("MAX_ARTIFACT_BYTES must be positive")
 
     def resolve_scan_path(self, source_path: str) -> Path:
         """Resolve a repository path and require it to stay under ``scan_root``."""

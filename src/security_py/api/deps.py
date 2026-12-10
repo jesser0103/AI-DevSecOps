@@ -12,6 +12,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ..service.artifacts import ArtifactStore
 from ..service.auth import AuthenticationError, Principal, authenticate_token
 from ..service.config import ServiceSettings
 from ..service.models import Membership, Repository, Tenant
@@ -47,6 +48,13 @@ async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
 
 SettingsDep = Annotated[ServiceSettings, Depends(get_settings)]
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
+
+
+def get_artifact_store(request: Request) -> ArtifactStore:
+    return cast(ArtifactStore, request.app.state.artifact_store)
+
+
+ArtifactStoreDep = Annotated[ArtifactStore, Depends(get_artifact_store)]
 
 
 async def principal_from_token(token: str, settings: ServiceSettings) -> Principal:

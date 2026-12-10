@@ -73,6 +73,7 @@ python -m security_py --no-exit src/
 export SECURITY_SERVICE_DATABASE_URL=postgresql+asyncpg://aida:aida-test@127.0.0.1:5432/aida
 export SECURITY_SERVICE_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
 export SECURITY_SERVICE_SCAN_ROOT=/srv/checkouts
+export SECURITY_SERVICE_ARTIFACT_ROOT=/srv/aida-artifacts
 
 security-admin init-db
 security-admin create-tenant --slug acme --name "Acme" --admin-subject alice

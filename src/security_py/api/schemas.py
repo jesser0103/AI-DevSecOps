@@ -121,6 +121,19 @@ class VerifyResponse(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class ArtifactResponse(BaseModel):
+    id: uuid.UUID
+    scan_job_id: uuid.UUID
+    repository: str
+    commit_sha: str
+    kind: str
+    media_type: str
+    digest: str
+    size_bytes: int
+    created_at: datetime
+    download_url: str
+
+
 class RepositoryRisk(BaseModel):
     repository: str
     total_findings: int

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
@@ -12,14 +13,21 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..service.artifacts import (
+    ArtifactNotFoundError,
+    artifact_storage_key,
+    digest_bytes,
+)
 from ..service.config import ScanPathError
 from ..service.evidence import verify_scan_evidence
-from ..service.models import Evidence, Finding, Override, Repository, ScanJob, utcnow
+from ..service.models import Artifact, Evidence, Finding, Override, Repository, ScanJob, utcnow
 from ..service.queue import enqueue_scan
 from ..service.rbac import Permission
 from .deps import (
+    ArtifactStoreDep,
     DashboardPrincipalDep,
     PrincipalDep,
     SessionDep,
@@ -31,6 +39,7 @@ from .deps import (
     resolve_repository,
 )
 from .schemas import (
+    ArtifactResponse,
     BlockingFinding,
     DashboardResponse,
     EvidenceSummary,
@@ -558,6 +567,235 @@ async def verify_receipt(
     expected = _sorted_finding_dicts(await _scan_findings(session, job_id))
     result = verify_scan_evidence(evidence.payload, expected_findings=expected)
     return VerifyResponse(valid=result.valid, decision=result.decision, errors=result.errors)
+
+
+# --------------------------------------------------------------------------- #
+# Artifacts (SARIF and SBOM blobs)
+# --------------------------------------------------------------------------- #
+
+
+def _artifact_url(tenant_slug: str, artifact_id: uuid.UUID) -> str:
+    return f"/api/v1/tenants/{tenant_slug}/artifacts/{artifact_id}"
+
+
+def _artifact_response(
+    artifact: Artifact,
+    *,
+    tenant_slug: str,
+    repository_slug: str,
+) -> ArtifactResponse:
+    return ArtifactResponse(
+        id=artifact.id,
+        scan_job_id=artifact.scan_job_id,
+        repository=repository_slug,
+        commit_sha=artifact.commit_sha,
+        kind=artifact.kind,
+        media_type=artifact.media_type,
+        digest=artifact.digest,
+        size_bytes=artifact.size_bytes,
+        created_at=artifact.created_at,
+        download_url=_artifact_url(tenant_slug, artifact.id),
+    )
+
+
+async def _scan_for_tenant(
+    session: AsyncSession,
+    access: TenantAccess,
+    job_id: uuid.UUID,
+) -> tuple[ScanJob, str]:
+    job = await session.scalar(
+        select(ScanJob).where(
+            ScanJob.id == job_id,
+            ScanJob.tenant_id == access.tenant.id,
+        )
+    )
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan not found")
+    slugs = await _repository_slugs(session, access)
+    return job, slugs.get(job.repository_id, "<unknown>")
+
+
+@router.get(
+    "/tenants/{tenant}/scans/{job_id}/artifacts",
+    response_model=list[ArtifactResponse],
+)
+async def list_artifacts(
+    job_id: uuid.UUID,
+    session: SessionDep,
+    access: ReceiptRead,
+) -> list[ArtifactResponse]:
+    job, repository_slug = await _scan_for_tenant(session, access, job_id)
+    rows = await session.scalars(
+        select(Artifact)
+        .where(
+            Artifact.tenant_id == access.tenant.id,
+            Artifact.scan_job_id == job.id,
+        )
+        .order_by(Artifact.kind)
+    )
+    return [
+        _artifact_response(
+            artifact,
+            tenant_slug=access.tenant.slug,
+            repository_slug=repository_slug,
+        )
+        for artifact in rows
+    ]
+
+
+@router.get("/tenants/{tenant}/artifacts/{artifact_id}", response_class=Response)
+async def download_artifact(
+    artifact_id: uuid.UUID,
+    session: SessionDep,
+    store: ArtifactStoreDep,
+    access: ReceiptRead,
+) -> Response:
+    artifact = await session.scalar(
+        select(Artifact).where(
+            Artifact.id == artifact_id,
+            Artifact.tenant_id == access.tenant.id,
+        )
+    )
+    if artifact is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+    try:
+        content = await store.get(artifact.storage_key)
+    except ArtifactNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Artifact content is missing from storage",
+        ) from exc
+    if digest_bytes(content) != artifact.digest:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Artifact content failed digest verification",
+        )
+    headers = {
+        "Content-Disposition": (
+            f'attachment; filename="{artifact.kind}-{artifact.scan_job_id}.json"'
+        ),
+        "ETag": f'"{artifact.digest.removeprefix("sha256:")}"',
+        "X-Content-Digest": artifact.digest,
+        "Cache-Control": "private, no-store",
+    }
+    return Response(content=content, media_type=artifact.media_type, headers=headers)
+
+
+@router.post(
+    "/tenants/{tenant}/scans/{job_id}/artifacts",
+    response_model=ArtifactResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_artifact(
+    job_id: uuid.UUID,
+    request: Request,
+    session: SessionDep,
+    settings: SettingsDep,
+    store: ArtifactStoreDep,
+    access: ScanCreateAccess,
+    kind: Annotated[str, Query(pattern=r"^sbom$")] = "sbom",
+) -> ArtifactResponse:
+    """Attach an SBOM produced by a build job to a scan.
+
+    SARIF is written by the worker. Build pipelines upload SBOMs here so the
+    blob is retained alongside the scan without putting it in PostgreSQL.
+    """
+    job, repository_slug = await _scan_for_tenant(session, access, job_id)
+    existing = await session.scalar(
+        select(Artifact).where(
+            Artifact.scan_job_id == job.id,
+            Artifact.kind == kind,
+        )
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"A {kind} artifact already exists for this scan",
+        )
+
+    declared_length = request.headers.get("content-length")
+    if declared_length is not None:
+        try:
+            if int(declared_length) > settings.max_artifact_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="Artifact exceeds the configured size limit",
+                )
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid Content-Length header",
+            ) from None
+
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type not in {"application/json", "application/sbom+json"}:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="SBOM uploads must use application/json",
+        )
+
+    content = await request.body()
+    if len(content) > settings.max_artifact_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Artifact exceeds the configured size limit",
+        )
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Artifact body must not be empty",
+        )
+    try:
+        parsed = json.loads(content)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="SBOM must be valid JSON",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="SBOM must be a JSON object",
+        )
+
+    digest = digest_bytes(content)
+    storage_key = artifact_storage_key(
+        tenant_id=job.tenant_id,
+        repository_id=job.repository_id,
+        scan_job_id=job.id,
+        kind=kind,
+        digest=digest,
+    )
+    await store.put(storage_key, content, media_type="application/json")
+
+    artifact = Artifact(
+        tenant_id=job.tenant_id,
+        repository_id=job.repository_id,
+        scan_job_id=job.id,
+        commit_sha=job.commit_sha,
+        kind=kind,
+        media_type="application/json",
+        digest=digest,
+        size_bytes=len(content),
+        storage_backend=settings.artifact_backend,
+        storage_key=storage_key,
+    )
+    session.add(artifact)
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        await store.delete(storage_key)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"A {kind} artifact already exists for this scan",
+        ) from None
+    await session.refresh(artifact)
+    return _artifact_response(
+        artifact,
+        tenant_slug=access.tenant.slug,
+        repository_slug=repository_slug,
+    )
 
 
 # --------------------------------------------------------------------------- #

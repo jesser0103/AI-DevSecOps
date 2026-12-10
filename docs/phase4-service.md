@@ -28,8 +28,9 @@ and service evidence uses the same canonical digest helpers as release receipts.
 | Component | Entry point | Responsibility |
 |-----------|-------------|----------------|
 | API | `security-service` | OpenAPI, JWT auth, tenant RBAC, queue submission, findings, overrides, evidence, dashboard |
-| Worker | `security-worker` | Claims queued jobs, scans a registered checkout, applies active overrides, stores findings and evidence |
+| Worker | `security-worker` | Claims queued jobs, scans a registered checkout, applies active overrides, stores SARIF blobs, findings, and evidence |
 | Admin CLI | `security-admin` / `python -m security_py.service` | Schema migrations, tenant creation, membership management |
+| Artifact storage | filesystem or S3 | Immutable SARIF/SBOM blobs referenced by digest; metadata stays in PostgreSQL |
 | Dashboard | `GET /dashboard/{tenant}` | Server-rendered HTML for risk, blocking findings, expiring overrides, evidence health |
 
 The API and worker are separate processes. Scale workers horizontally; each job
@@ -53,6 +54,7 @@ export SECURITY_SERVICE_DATABASE_URL=postgresql+asyncpg://aida:aida-test@127.0.0
 export SECURITY_SERVICE_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
 export SECURITY_SERVICE_JWT_ISSUER=https://issuer.example
 export SECURITY_SERVICE_SCAN_ROOT=/srv/checkouts
+export SECURITY_SERVICE_ARTIFACT_ROOT=/srv/aida-artifacts
 export SECURITY_SERVICE_AUTO_CREATE_SCHEMA=true
 
 # 3. Install and bootstrap
@@ -83,6 +85,36 @@ development convenience. Production deployments should migrate as a separate
 step, keep `AUTO_CREATE_SCHEMA=false`, and back up the database first.
 `alembic check` verifies that the models and migration history agree.
 
+## Artifact storage
+
+PostgreSQL stores artifact metadata, never the blob itself. The worker writes
+the SARIF document for every successful scan; build pipelines can attach an SBOM
+to a scan through the API. Each artifact is identified by a SHA-256 digest and
+stored under a tenant/repository/scan-scoped key.
+
+The default backend is the filesystem:
+
+```bash
+export SECURITY_SERVICE_ARTIFACT_BACKEND=filesystem
+export SECURITY_SERVICE_ARTIFACT_ROOT=/var/lib/aida/artifacts
+```
+
+For S3 or an S3-compatible service such as MinIO, use the standard boto3
+credential chain (instance role, environment, or shared config):
+
+```bash
+export SECURITY_SERVICE_ARTIFACT_BACKEND=s3
+export SECURITY_SERVICE_S3_BUCKET=aida-artifacts
+export SECURITY_SERVICE_S3_PREFIX=service
+export SECURITY_SERVICE_S3_REGION=us-east-1
+# export SECURITY_SERVICE_S3_ENDPOINT_URL=http://minio:9000
+```
+
+Downloads re-check the stored digest before returning bytes, so locally tampered
+files are rejected. The filesystem backend resolves every key under
+`ARTIFACT_ROOT` and refuses path traversal. Artifact retention and deletion are
+part of the operational-hardening work, not the scan path.
+
 ## Configuration
 
 All variables use the `SECURITY_SERVICE_` prefix.
@@ -106,6 +138,13 @@ All variables use the `SECURITY_SERVICE_` prefix.
 | `OTEL_ENABLED` | `false` | Installs the OpenTelemetry tracer provider |
 | `OTEL_SERVICE_NAME` | `ai-devsecops-service` | `service.name` resource attribute |
 | `OTEL_EXPORTER_ENDPOINT` | — | OTLP/HTTP traces endpoint; spans are dropped when unset |
+| `ARTIFACT_BACKEND` | `filesystem` | `filesystem` or `s3` |
+| `ARTIFACT_ROOT` | `artifacts` | Filesystem backend root; created on startup |
+| `S3_BUCKET` | — | Required when `ARTIFACT_BACKEND=s3` |
+| `S3_PREFIX` | empty | Optional key prefix inside the bucket |
+| `S3_ENDPOINT_URL` | AWS default | Set for MinIO and other S3-compatible services |
+| `S3_REGION` | boto3 default | Bucket region |
+| `MAX_ARTIFACT_BYTES` | `25000000` | Maximum SBOM upload size |
 
 `SCAN_ROOT` is a hard boundary: repository creation and worker execution both
 reject paths that escape it, including symlink-resolved paths.
@@ -170,6 +209,9 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/auth/session \
 | `POST` | `/api/v1/tenants/{tenant}/overrides/{id}/revoke` | `override:manage` |
 | `GET` | `/api/v1/tenants/{tenant}/receipts/{job_id}` | `receipt:read` |
 | `GET` | `/api/v1/tenants/{tenant}/receipts/{job_id}/verify` | `receipt:read` |
+| `GET` | `/api/v1/tenants/{tenant}/scans/{job_id}/artifacts` | `receipt:read` |
+| `POST` | `/api/v1/tenants/{tenant}/scans/{job_id}/artifacts?kind=sbom` | `scan:create` |
+| `GET` | `/api/v1/tenants/{tenant}/artifacts/{artifact_id}` | `receipt:read` |
 | `GET` | `/api/v1/tenants/{tenant}/dashboard` | `dashboard:read` |
 | `GET` | `/dashboard/{tenant}` | `dashboard:read` (cookie or bearer) |
 
@@ -210,6 +252,8 @@ It records:
 - tenant, repository slug, commit SHA, and scan job ID;
 - a source-tree digest and the serialized scanner findings;
 - the SARIF document digest and the finding snapshot digest;
+- artifact descriptors for the stored SARIF/SBOM blobs (kind, media type,
+  digest, size), with the SARIF descriptor required to match `sarif_digest`;
 - the re-derived decision (`BLOCK` for unsuppressed HIGH/CRITICAL,
   `MANUAL_REVIEW` for other findings, `APPROVE` when none remain);
 - the active override snapshot with owner, reason, ticket, and expiry;
@@ -266,8 +310,9 @@ uv run pytest tests/service -v
 
 The suite covers tenant isolation, RBAC boundaries, path confinement, the full
 queued-scan path, idempotent redelivery, stale-lock recovery, retry exhaustion,
-override lifecycle and expiry, dashboard aggregation, evidence tampering, and
-telemetry redaction.
+override lifecycle and expiry, dashboard aggregation, evidence tampering,
+artifact storage/download, SBOM upload, digest verification, and telemetry
+redaction.
 
 CI runs the same tests in a dedicated `service` job with a PostgreSQL 16 service
 container.
@@ -280,5 +325,7 @@ container.
   revocation beyond token expiry.
 - Workers trust checkouts already present under `SCAN_ROOT`; cloning and
   per-job sandboxing are out of scope.
+- Artifact retention, deletion, and lifecycle policies are not automated yet.
+  Back up `ARTIFACT_ROOT` or the S3 bucket together with PostgreSQL.
 - Service evidence is a queryable operational proof, not a signature. Release
   receipts plus GitHub attestations remain the portable release proof.

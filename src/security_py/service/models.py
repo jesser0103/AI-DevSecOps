@@ -199,3 +199,35 @@ class Evidence(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
+
+
+class Artifact(Base):
+    """Metadata for an immutable SARIF or SBOM blob in object storage."""
+
+    __tablename__ = "artifacts"
+    __table_args__ = (
+        UniqueConstraint("scan_job_id", "kind", name="uq_artifact_scan_job_kind"),
+        Index("ix_artifacts_tenant_created", "tenant_id", "created_at"),
+        Index("ix_artifacts_digest", "digest"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True
+    )
+    repository_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("repositories.id", ondelete="CASCADE"), index=True
+    )
+    scan_job_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("scan_jobs.id", ondelete="CASCADE")
+    )
+    commit_sha: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(32))
+    media_type: Mapped[str] = mapped_column(String(120))
+    digest: Mapped[str] = mapped_column(String(80))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    storage_backend: Mapped[str] = mapped_column(String(20))
+    storage_key: Mapped[str] = mapped_column(String(1024))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )

@@ -16,10 +16,17 @@ from opentelemetry.trace import Status, StatusCode
 from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from ..service.artifacts import (
+    ArtifactStore,
+    artifact_storage_key,
+    canonical_json_bytes,
+    create_artifact_store,
+    digest_bytes,
+)
 from ..service.config import ServiceSettings
 from ..service.db import create_engine, create_session_factory
 from ..service.evidence import build_scan_evidence, verify_scan_evidence
-from ..service.models import Evidence, Finding, Override, Repository, ScanJob
+from ..service.models import Artifact, Evidence, Finding, Override, Repository, ScanJob
 from ..service.queue import (
     STATUS_SUCCEEDED,
     claim_job,
@@ -52,6 +59,7 @@ class ScanWorker:
         self._worker_id = worker_id or default_worker_id()
         self._engine: AsyncEngine = create_engine(settings)
         self._sessions: async_sessionmaker[AsyncSession] = create_session_factory(self._engine)
+        self._artifacts: ArtifactStore = create_artifact_store(settings)
         if settings.otel_enabled:
             configure_telemetry(settings)
         self._tracer = trace.get_tracer("security_py.worker")
@@ -162,6 +170,27 @@ class ScanWorker:
         overrides = await self._active_overrides(session, job=job, now=now)
         findings, applied = apply_overrides(outcome.findings, overrides)
 
+        sarif_bytes = canonical_json_bytes(outcome.sarif)
+        sarif_digest = digest_bytes(sarif_bytes)
+        storage_key = artifact_storage_key(
+            tenant_id=job.tenant_id,
+            repository_id=job.repository_id,
+            scan_job_id=job.id,
+            kind="sarif",
+            digest=sarif_digest,
+        )
+        await self._artifacts.put(
+            storage_key,
+            sarif_bytes,
+            media_type="application/sarif+json",
+        )
+        artifact_descriptor = {
+            "kind": "sarif",
+            "media_type": "application/sarif+json",
+            "digest": sarif_digest,
+            "size_bytes": len(sarif_bytes),
+        }
+
         evidence_payload = build_scan_evidence(
             tenant_id=str(job.tenant_id),
             repository=repository.slug,
@@ -172,6 +201,7 @@ class ScanWorker:
             sarif=outcome.sarif,
             overrides=applied,
             scanner_version=_scanner_version(),
+            artifacts=[artifact_descriptor],
         )
         verification = verify_scan_evidence(evidence_payload)
         if not verification.valid:
@@ -212,6 +242,35 @@ class ScanWorker:
                 payload=evidence_payload,
             )
         )
+
+        artifact = await session.scalar(
+            select(Artifact).where(
+                Artifact.scan_job_id == job.id,
+                Artifact.kind == "sarif",
+            )
+        )
+        if artifact is None:
+            session.add(
+                Artifact(
+                    tenant_id=job.tenant_id,
+                    repository_id=job.repository_id,
+                    scan_job_id=job.id,
+                    commit_sha=job.commit_sha,
+                    kind="sarif",
+                    media_type="application/sarif+json",
+                    digest=sarif_digest,
+                    size_bytes=len(sarif_bytes),
+                    storage_backend=self._settings.artifact_backend,
+                    storage_key=storage_key,
+                )
+            )
+        else:
+            artifact.media_type = "application/sarif+json"
+            artifact.digest = sarif_digest
+            artifact.size_bytes = len(sarif_bytes)
+            artifact.storage_backend = self._settings.artifact_backend
+            artifact.storage_key = storage_key
+
         job.status = STATUS_SUCCEEDED
         job.error = None
         job.locked_at = None

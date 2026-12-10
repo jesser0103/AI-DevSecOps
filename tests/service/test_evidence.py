@@ -8,6 +8,7 @@ from typing import Any
 from security_py.receipts.receipt import compute_receipt_digest
 from security_py.service.evidence import (
     build_scan_evidence,
+    canonical_digest,
     derive_decision,
     verify_scan_evidence,
 )
@@ -33,7 +34,11 @@ def _finding(
     }
 
 
-def _evidence(findings: list[dict[str, Any]], overrides: list[dict[str, Any]] | None = None):
+def _evidence(
+    findings: list[dict[str, Any]],
+    overrides: list[dict[str, Any]] | None = None,
+    artifacts: list[dict[str, Any]] | None = None,
+):
     return build_scan_evidence(
         tenant_id="tenant-1",
         repository="demo",
@@ -44,6 +49,7 @@ def _evidence(findings: list[dict[str, Any]], overrides: list[dict[str, Any]] | 
         sarif={"version": "2.1.0", "runs": []},
         overrides=overrides or [],
         scanner_version="1.0.0",
+        artifacts=artifacts or [],
     )
 
 
@@ -115,3 +121,50 @@ def test_override_must_be_active_when_scan_ran() -> None:
     result = verify_scan_evidence(payload)
     assert not result.valid
     assert any("already expired" in error for error in result.errors)
+
+
+def test_sarif_artifact_digest_must_match_evidence() -> None:
+    sarif = {"version": "2.1.0", "runs": []}
+    digest = canonical_digest(sarif)
+    payload = _evidence(
+        [_finding()],
+        artifacts=[
+            {
+                "kind": "sarif",
+                "media_type": "application/sarif+json",
+                "digest": digest,
+                "size_bytes": 10,
+            }
+        ],
+    )
+    assert verify_scan_evidence(payload).valid
+
+    tampered = dict(payload)
+    tampered["artifacts"] = [
+        {
+            "kind": "sarif",
+            "media_type": "application/sarif+json",
+            "digest": canonical_digest({"different": True}),
+            "size_bytes": 10,
+        }
+    ]
+    result = verify_scan_evidence(tampered)
+    assert not result.valid
+    assert any("stored SARIF artifact" in error for error in result.errors)
+
+
+def test_evidence_rejects_unknown_artifact_kind() -> None:
+    payload = _evidence(
+        [],
+        artifacts=[
+            {
+                "kind": "exe",
+                "media_type": "application/octet-stream",
+                "digest": "sha256:" + "a" * 64,
+                "size_bytes": 1,
+            }
+        ],
+    )
+    result = verify_scan_evidence(payload)
+    assert not result.valid
+    assert any("unsupported kind" in error for error in result.errors)

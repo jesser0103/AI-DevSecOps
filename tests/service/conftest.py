@@ -134,6 +134,9 @@ async def service(tmp_path: Path) -> AsyncIterator[ServiceContext]:
         worker_poll_seconds=0.01,
         worker_visibility_timeout_seconds=60,
         worker_max_attempts=3,
+        artifact_backend="filesystem",
+        artifact_root=tmp_path / "artifacts",
+        max_artifact_bytes=1_000_000,
     )
     app = create_app(settings)
 

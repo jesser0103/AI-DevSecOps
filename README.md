@@ -122,6 +122,7 @@ docker run -d --name aida-postgres \
 export SECURITY_SERVICE_DATABASE_URL=postgresql+asyncpg://aida:aida-test@127.0.0.1:5432/aida
 export SECURITY_SERVICE_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
 export SECURITY_SERVICE_SCAN_ROOT=/srv/checkouts
+export SECURITY_SERVICE_ARTIFACT_ROOT=/srv/aida-artifacts
 
 # Bootstrap tenant and run API + worker
 uv run security-admin init-db
@@ -172,7 +173,7 @@ AI-DevSecOps/
 │   │   └── security_validator.py # Orchestrator
 │   ├── reporters/sarif.py        # SARIF 2.1.0 exporter
 │   ├── receipts/                 # Supply-chain receipt creation + verification
-│   ├── service/                  # Phase 4 settings, DB, auth, RBAC, evidence, queue
+│   ├── service/                  # Phase 4 settings, DB, auth, RBAC, evidence, queue, artifacts
 │   ├── api/                      # FastAPI app, routes, dashboard template
 │   ├── workers/                  # PostgreSQL queue worker (security-worker)
 │   ├── types/violations.py       # Data structures
