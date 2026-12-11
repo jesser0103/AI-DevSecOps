@@ -321,7 +321,9 @@ Schema changes are versioned Alembic migrations, SARIF/SBOM blobs are stored in 
 filesystem or S3-compatible artifact store, workers clone queued commits into
 temporary workspaces, an optional Docker sandbox provides per-job isolation, and
 scan evidence records either pipeline-declared model metadata or an observed
-local Layer 4 model digest for drift. CI runs the service suite in a dedicated
+local Layer 4 model digest for drift. Administrators manage tenant membership
+through the API or CSRF-protected dashboard forms, and the last administrator
+cannot be removed or demoted. CI runs the service suite in a dedicated
 PostgreSQL job.
 
 ## Phase 5 — Containerize, Then Deploy to Kubernetes

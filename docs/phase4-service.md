@@ -277,15 +277,26 @@ every query.
 | `dashboard:read` | ✓ | ✓ | ✓ | ✓ |
 | `member:manage` | — | — | — | ✓ |
 
-`member:manage` is enforced by the admin CLI (`add-member`); tenant membership is
-not mutable through the HTTP API in Phase 4.
+`member:manage` allows administrators to list, add, update, and remove tenant
+members through the HTTP API or the dashboard. The service rejects any change
+that would remove or demote the last administrator with `409`, so a tenant can
+never lock itself out. The admin CLI (`add-member`) remains available for
+bootstrap and break-glass operations.
 
 ### Browser dashboard session
 
 `POST /api/v1/auth/session` accepts a bearer token and sets an `HttpOnly`,
 `SameSite=Lax` cookie. The cookie is accepted **only** by the HTML dashboard
-route. API routes and all mutations require a bearer token, so a stolen cookie
-cannot submit scans or change findings.
+routes. API routes and all scan, finding, and override mutations require a
+bearer token, so a stolen cookie cannot submit scans or change findings.
+Dashboard member forms are the only cookie-authenticated mutations and require
+the CSRF token described below.
+
+Administrators also get member-management forms on the dashboard. Those forms
+use a double-submit CSRF token: a random token is stored in a second
+`HttpOnly`, `SameSite=Lax` cookie scoped to the dashboard path and echoed in a
+hidden form field. A cross-site request cannot read the cookie, so it cannot
+produce a matching token. Invalid or missing tokens return `403`.
 
 ```bash
 curl -s -X POST http://127.0.0.1:8080/api/v1/auth/session \
@@ -300,7 +311,10 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/auth/session \
 | `GET` | `/healthz`, `/readyz` | none |
 | `POST` | `/api/v1/auth/session` | valid token |
 | `GET` | `/api/v1/me` | valid token |
-| `POST` / `GET` | `/api/v1/tenants/{tenant}/repositories` | `repository:manage` / `scan:read` |
+| `GET` | `/api/v1/tenants/{tenant}/repositories` | `scan:read` |
+| `POST` | `/api/v1/tenants/{tenant}/repositories` | `repository:manage` |
+| `GET` / `POST` | `/api/v1/tenants/{tenant}/members` | `member:manage` |
+| `PATCH` / `DELETE` | `/api/v1/tenants/{tenant}/members/{member_id}` | `member:manage` |
 | `POST` | `/api/v1/tenants/{tenant}/repositories/{repo}/scans` | `scan:create` |
 | `GET` | `/api/v1/tenants/{tenant}/scans` | `scan:read` |
 | `GET` | `/api/v1/tenants/{tenant}/scans/{job_id}` | `scan:read` |
@@ -383,7 +397,9 @@ from findings rather than trusted.
 - unsuppressed HIGH/CRITICAL findings with commit, receipt ID, and remediation state;
 - model usage and drift across recorded evidence, including policy versions;
 - overrides expiring within seven days;
-- evidence verification counts and LLM invocation counts.
+- evidence verification counts and LLM invocation counts;
+- for administrators, the tenant member list with add, role-change, and remove
+  forms.
 
 The JSON equivalent is `GET /api/v1/tenants/{tenant}/dashboard`. Risk reflects
 the latest scan per repository; older scans remain available as history through
@@ -420,7 +436,8 @@ uv run pytest tests/service -v
 The suite covers tenant isolation, RBAC boundaries, path confinement, the full
 queued-scan path, idempotent redelivery, stale-lock recovery, retry exhaustion,
 override lifecycle and expiry, dashboard aggregation, model metadata and drift,
-evidence tampering, artifact storage/download, SBOM upload, digest verification,
+member management and last-administrator protection, dashboard CSRF, evidence
+tampering, artifact storage/download, SBOM upload, digest verification,
 repository cloning, workspace cleanup, Docker command hardening, and telemetry
 redaction.
 

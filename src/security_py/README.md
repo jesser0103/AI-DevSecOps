@@ -86,7 +86,9 @@ The API serves OpenAPI at `/docs`, tenant JSON under `/api/v1`, and a dashboard 
 `/dashboard/{tenant}`. Repositories can be registered with a local `source_path`
 or a `clone_url`; set `SANDBOX_BACKEND=docker` with a pinned `SANDBOX_IMAGE` for
 untrusted checkouts. Scan requests may report model metadata, or set
-`LLM_ENABLED=true` to run Layer 4 locally and record model digests for drift. See
+`LLM_ENABLED=true` to run Layer 4 locally and record model digests for drift.
+Administrators can manage members through the API or the dashboard; the last
+administrator cannot be removed or demoted. See
 [`docs/phase4-service.md`](../../docs/phase4-service.md) for authentication,
 RBAC, queue semantics, evidence verification, and telemetry redaction.
 

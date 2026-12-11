@@ -9,8 +9,35 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..service.llm import normalize_digest
+from ..service.rbac import Role
 
 _SUPPORTED_REMEDIATION = Literal["open", "in_progress", "fixed", "accepted"]
+
+
+class MemberCreate(BaseModel):
+    subject: str = Field(min_length=1, max_length=200)
+    role: Role
+
+    @field_validator("subject")
+    @classmethod
+    def _strip_subject(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("subject must not be blank")
+        return stripped
+
+
+class MemberUpdate(BaseModel):
+    role: Role
+
+
+class MemberResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    subject: str
+    role: str
+    created_at: datetime
 
 
 class MeResponse(BaseModel):

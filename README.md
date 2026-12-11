@@ -138,7 +138,9 @@ OpenAPI is at `http://127.0.0.1:8080/docs`; the dashboard is at
 temporary workspace. For untrusted repositories set `SANDBOX_BACKEND=docker`
 and point `SANDBOX_IMAGE` at a pinned scanner image. Scans accept pipeline-
 reported model metadata, or enable `LLM_ENABLED=true` to run Layer 4 against
-Ollama and record real model digests for drift. See
+Ollama and record real model digests for drift. Administrators can manage tenant
+members through `/api/v1/tenants/{tenant}/members` or the dashboard member
+forms; the service refuses to remove or demote the last administrator. See
 [`docs/phase4-service.md`](docs/phase4-service.md) for RBAC, queue recovery,
 evidence verification, telemetry redaction, and deployment details.
 

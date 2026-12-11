@@ -8,11 +8,12 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,10 +24,21 @@ from ..service.artifacts import (
 )
 from ..service.config import ScanPathError
 from ..service.evidence import canonical_digest, verify_scan_evidence
-from ..service.models import Artifact, Evidence, Finding, Override, Repository, ScanJob, utcnow
+from ..service.models import (
+    Artifact,
+    Evidence,
+    Finding,
+    Membership,
+    Override,
+    Repository,
+    ScanJob,
+    Tenant,
+    utcnow,
+)
 from ..service.queue import enqueue_scan
-from ..service.rbac import Permission
+from ..service.rbac import Permission, Role
 from ..service.workspace import InvalidCloneUrlError, validate_clone_url
+from . import csrf
 from .deps import (
     ArtifactStoreDep,
     DashboardPrincipalDep,
@@ -47,6 +59,9 @@ from .schemas import (
     ExpiringOverride,
     FindingResponse,
     FindingUpdate,
+    MemberCreate,
+    MemberResponse,
+    MemberUpdate,
     MeResponse,
     ModelUsage,
     OverrideCreate,
@@ -71,6 +86,7 @@ FindingUpdateAccess = Annotated[
 ]
 OverrideRead = Annotated[TenantAccess, Depends(require_permission(Permission.OVERRIDE_READ))]
 OverrideManage = Annotated[TenantAccess, Depends(require_permission(Permission.OVERRIDE_MANAGE))]
+MemberManage = Annotated[TenantAccess, Depends(require_permission(Permission.MEMBER_MANAGE))]
 ReceiptRead = Annotated[TenantAccess, Depends(require_permission(Permission.RECEIPT_READ))]
 RepositoryManage = Annotated[
     TenantAccess, Depends(require_permission(Permission.REPOSITORY_MANAGE))
@@ -184,6 +200,212 @@ async def list_repositories(
         select(Repository).where(Repository.tenant_id == access.tenant.id).order_by(Repository.slug)
     )
     return list(rows)
+
+
+# --------------------------------------------------------------------------- #
+# Members
+# --------------------------------------------------------------------------- #
+
+
+class LastAdministratorError(RuntimeError):
+    """Raised when an operation would leave a tenant without an administrator."""
+
+
+async def _lock_tenant(session: AsyncSession, access: TenantAccess) -> None:
+    """Serialize membership mutations so last-admin checks cannot race."""
+    await session.scalar(select(Tenant).where(Tenant.id == access.tenant.id).with_for_update())
+
+
+async def _has_other_administrator(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    excluding: Membership,
+) -> bool:
+    count = await session.scalar(
+        select(func.count())
+        .select_from(Membership)
+        .where(
+            Membership.tenant_id == tenant_id,
+            Membership.role == Role.ADMINISTRATOR.value,
+            Membership.id != excluding.id,
+        )
+    )
+    return int(count or 0) > 0
+
+
+async def _upsert_membership(
+    session: AsyncSession,
+    access: TenantAccess,
+    *,
+    subject: str,
+    role: Role,
+) -> tuple[Membership, bool]:
+    await _lock_tenant(session, access)
+    existing = await session.scalar(
+        select(Membership).where(
+            Membership.tenant_id == access.tenant.id,
+            Membership.subject == subject,
+        )
+    )
+    if existing is not None:
+        if (
+            existing.role == Role.ADMINISTRATOR.value
+            and role is not Role.ADMINISTRATOR
+            and not await _has_other_administrator(
+                session, tenant_id=access.tenant.id, excluding=existing
+            )
+        ):
+            raise LastAdministratorError
+        existing.role = role.value
+        await session.commit()
+        await session.refresh(existing)
+        return existing, False
+
+    membership = Membership(
+        tenant_id=access.tenant.id,
+        subject=subject,
+        role=role.value,
+    )
+    session.add(membership)
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Member already exists",
+        ) from None
+    await session.refresh(membership)
+    return membership, True
+
+
+async def _resolve_membership(
+    session: AsyncSession,
+    access: TenantAccess,
+    member_id: uuid.UUID,
+) -> Membership:
+    membership = await session.scalar(
+        select(Membership).where(
+            Membership.tenant_id == access.tenant.id,
+            Membership.id == member_id,
+        )
+    )
+    if membership is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Member not found")
+    return membership
+
+
+async def _change_member_role(
+    session: AsyncSession,
+    access: TenantAccess,
+    member_id: uuid.UUID,
+    role: Role,
+) -> Membership:
+    await _lock_tenant(session, access)
+    membership = await _resolve_membership(session, access, member_id)
+    if (
+        membership.role == Role.ADMINISTRATOR.value
+        and role is not Role.ADMINISTRATOR
+        and not await _has_other_administrator(
+            session, tenant_id=access.tenant.id, excluding=membership
+        )
+    ):
+        raise LastAdministratorError
+    membership.role = role.value
+    await session.commit()
+    await session.refresh(membership)
+    return membership
+
+
+async def _delete_member(
+    session: AsyncSession,
+    access: TenantAccess,
+    member_id: uuid.UUID,
+) -> None:
+    await _lock_tenant(session, access)
+    membership = await _resolve_membership(session, access, member_id)
+    if membership.role == Role.ADMINISTRATOR.value and not await _has_other_administrator(
+        session, tenant_id=access.tenant.id, excluding=membership
+    ):
+        raise LastAdministratorError
+    await session.delete(membership)
+    await session.commit()
+
+
+@router.get("/tenants/{tenant}/members", response_model=list[MemberResponse])
+async def list_members(
+    session: SessionDep,
+    access: MemberManage,
+) -> list[Membership]:
+    rows = await session.scalars(
+        select(Membership)
+        .where(Membership.tenant_id == access.tenant.id)
+        .order_by(Membership.subject)
+    )
+    return list(rows)
+
+
+@router.post(
+    "/tenants/{tenant}/members",
+    response_model=MemberResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_member(
+    payload: MemberCreate,
+    response: Response,
+    session: SessionDep,
+    access: MemberManage,
+) -> Membership:
+    try:
+        membership, created = await _upsert_membership(
+            session, access, subject=payload.subject, role=payload.role
+        )
+    except LastAdministratorError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Tenant must keep at least one administrator",
+        ) from None
+    response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+    return membership
+
+
+@router.patch(
+    "/tenants/{tenant}/members/{member_id}",
+    response_model=MemberResponse,
+)
+async def update_member(
+    member_id: uuid.UUID,
+    payload: MemberUpdate,
+    session: SessionDep,
+    access: MemberManage,
+) -> Membership:
+    try:
+        return await _change_member_role(session, access, member_id, payload.role)
+    except LastAdministratorError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Tenant must keep at least one administrator",
+        ) from None
+
+
+@router.delete(
+    "/tenants/{tenant}/members/{member_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_member(
+    member_id: uuid.UUID,
+    session: SessionDep,
+    access: MemberManage,
+) -> Response:
+    try:
+        await _delete_member(session, access, member_id)
+    except LastAdministratorError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Tenant must keep at least one administrator",
+        ) from None
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # --------------------------------------------------------------------------- #
@@ -1009,6 +1231,7 @@ async def dashboard_page(
     request: Request,
     principal: DashboardPrincipalDep,
     session: SessionDep,
+    settings: SettingsDep,
 ) -> HTMLResponse:
     access = await ensure_tenant_member(
         session,
@@ -1017,11 +1240,112 @@ async def dashboard_page(
         permission=Permission.DASHBOARD_READ,
     )
     data = await _build_dashboard(session, access)
-    return templates.TemplateResponse(
+    can_manage_members = Permission.MEMBER_MANAGE in access.permissions
+    members: list[Membership] = []
+    csrf_token = ""
+    issue_csrf_cookie = False
+    if can_manage_members:
+        members = list(
+            await session.scalars(
+                select(Membership)
+                .where(Membership.tenant_id == access.tenant.id)
+                .order_by(Membership.subject)
+            )
+        )
+        csrf_token, issue_csrf_cookie = csrf.issue_token(request, settings)
+
+    response = templates.TemplateResponse(
         request=request,
         name="dashboard.html",
-        context={"data": data, "role": access.role.value},
+        context={
+            "data": data,
+            "role": access.role.value,
+            "members": members,
+            "can_manage_members": can_manage_members,
+            "csrf_token": csrf_token,
+            "error": request.query_params.get("error"),
+        },
     )
+    if issue_csrf_cookie:
+        response.set_cookie(
+            csrf.cookie_name(settings),
+            csrf_token,
+            max_age=3600,
+            httponly=True,
+            secure=settings.session_cookie_secure,
+            samesite="lax",
+            path=f"/dashboard/{tenant}",
+        )
+    return response
+
+
+def _dashboard_redirect(tenant: str, message: str | None = None) -> RedirectResponse:
+    url = f"/dashboard/{tenant}"
+    if message:
+        url = f"{url}?{urlencode({'error': message})}"
+    return RedirectResponse(url=url, status_code=status.HTTP_303_SEE_OTHER)
+
+
+@page_router.post("/dashboard/{tenant}/members", include_in_schema=False)
+async def dashboard_upsert_member(
+    tenant: str,
+    request: Request,
+    principal: DashboardPrincipalDep,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> RedirectResponse:
+    access = await ensure_tenant_member(
+        session,
+        tenant_slug=tenant,
+        subject=principal.subject,
+        permission=Permission.MEMBER_MANAGE,
+    )
+    body = await request.body()
+    csrf.verify(request, body, settings)
+    form = csrf.parse_form(body)
+    subject = form.get("subject", "").strip()
+    if not subject or len(subject) > 200:
+        return _dashboard_redirect(tenant, "Enter a subject between 1 and 200 characters")
+    try:
+        role = Role(form.get("role", ""))
+    except ValueError:
+        return _dashboard_redirect(tenant, "Choose a valid role")
+    try:
+        await _upsert_membership(session, access, subject=subject, role=role)
+    except LastAdministratorError:
+        return _dashboard_redirect(tenant, "Tenant must keep at least one administrator")
+    return _dashboard_redirect(tenant)
+
+
+@page_router.post("/dashboard/{tenant}/members/{member_id}", include_in_schema=False)
+async def dashboard_update_member(
+    tenant: str,
+    member_id: uuid.UUID,
+    request: Request,
+    principal: DashboardPrincipalDep,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> RedirectResponse:
+    access = await ensure_tenant_member(
+        session,
+        tenant_slug=tenant,
+        subject=principal.subject,
+        permission=Permission.MEMBER_MANAGE,
+    )
+    body = await request.body()
+    csrf.verify(request, body, settings)
+    form = csrf.parse_form(body)
+    action = form.get("action", "update")
+    try:
+        if action == "delete":
+            await _delete_member(session, access, member_id)
+        else:
+            await _change_member_role(session, access, member_id, Role(form.get("role", "")))
+    except LastAdministratorError:
+        return _dashboard_redirect(tenant, "Tenant must keep at least one administrator")
+    except ValueError:
+        return _dashboard_redirect(tenant, "Choose a valid role")
+    return _dashboard_redirect(tenant)
 
 
 __all__ = ["page_router", "router"]

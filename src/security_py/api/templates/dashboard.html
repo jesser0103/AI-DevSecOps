@@ -61,6 +61,27 @@
       .empty { color: var(--muted); padding: 14px 12px; }
       a { color: var(--accent); text-decoration: none; }
       a:hover { text-decoration: underline; }
+      input, select, button {
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 5px 8px;
+        font: inherit;
+      }
+      button { cursor: pointer; }
+      button:hover { border-color: var(--accent); }
+      button.danger { color: var(--danger); border-color: var(--danger); }
+      form.inline { display: flex; gap: 6px; align-items: center; margin: 0; }
+      form.add-member { display: flex; gap: 8px; align-items: center; margin: 0 0 10px; flex-wrap: wrap; }
+      .error {
+        background: rgba(248, 81, 73, .1);
+        border: 1px solid var(--danger);
+        color: var(--danger);
+        padding: 10px 12px;
+        border-radius: 8px;
+        margin-bottom: 18px;
+      }
       footer { margin-top: 36px; color: var(--muted); font-size: 11px; }
     </style>
   </head>
@@ -71,6 +92,9 @@
     </header>
 
     <main>
+      {% if error %}
+      <div class="error">{{ error }}</div>
+      {% endif %}
       <div class="cards">
         <div class="card">
           <div class="label">Repositories</div>
@@ -225,6 +249,51 @@
           </tbody>
         </table>
       </section>
+
+      {% if can_manage_members %}
+      <section>
+        <h2>Members</h2>
+        <form class="add-member" method="post" action="/dashboard/{{ data.tenant }}/members">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <input name="subject" maxlength="200" placeholder="subject or email" required />
+          <select name="role">
+            <option value="developer">developer</option>
+            <option value="reviewer">reviewer</option>
+            <option value="security_engineer">security engineer</option>
+            <option value="administrator">administrator</option>
+          </select>
+          <button type="submit">Add or update member</button>
+        </form>
+        <table>
+          <thead>
+            <tr><th>Subject</th><th>Role</th><th>Added</th></tr>
+          </thead>
+          <tbody>
+            {% for member in members %}
+            <tr>
+              <td class="mono">{{ member.subject }}</td>
+              <td>
+                <form class="inline" method="post" action="/dashboard/{{ data.tenant }}/members/{{ member.id }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                  <select name="role">
+                    <option value="developer" {{ 'selected' if member.role == 'developer' else '' }}>developer</option>
+                    <option value="reviewer" {{ 'selected' if member.role == 'reviewer' else '' }}>reviewer</option>
+                    <option value="security_engineer" {{ 'selected' if member.role == 'security_engineer' else '' }}>security engineer</option>
+                    <option value="administrator" {{ 'selected' if member.role == 'administrator' else '' }}>administrator</option>
+                  </select>
+                  <button type="submit" name="action" value="update">Update</button>
+                  <button type="submit" name="action" value="delete" class="danger">Remove</button>
+                </form>
+              </td>
+              <td class="mono">{{ member.created_at.strftime("%Y-%m-%d") }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="3" class="empty">No members recorded yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </section>
+      {% endif %}
 
       <footer>
         Evidence is digest-backed and re-verified on this page. The database is the
