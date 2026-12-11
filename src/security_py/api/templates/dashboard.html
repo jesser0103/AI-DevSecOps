@@ -188,17 +188,18 @@
         <h2>Model usage &amp; drift</h2>
         <table>
           <thead>
-            <tr><th>Model</th><th>Digest</th><th>Scans</th></tr>
+            <tr><th>Model</th><th>Digest</th><th>Policy</th><th>Scans</th></tr>
           </thead>
           <tbody>
             {% for model in data.models %}
             <tr>
               <td class="mono">{{ model.name }}</td>
               <td class="mono">{{ (model.digest|string|truncate(20, True, '')) if model.digest else "—" }}</td>
+              <td class="mono">{{ model.policy_version or "—" }}</td>
               <td>{{ model.scans }}</td>
             </tr>
             {% else %}
-            <tr><td colspan="3" class="empty">No evidence recorded yet.</td></tr>
+            <tr><td colspan="4" class="empty">No evidence recorded yet.</td></tr>
             {% endfor %}
           </tbody>
         </table>

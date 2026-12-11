@@ -22,7 +22,7 @@ from ..service.artifacts import (
     digest_bytes,
 )
 from ..service.config import ScanPathError
-from ..service.evidence import verify_scan_evidence
+from ..service.evidence import canonical_digest, verify_scan_evidence
 from ..service.models import Artifact, Evidence, Finding, Override, Repository, ScanJob, utcnow
 from ..service.queue import enqueue_scan
 from ..service.rbac import Permission
@@ -261,13 +261,20 @@ async def create_scan(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> ScanJobResponse:
     repo = await resolve_repository(session, access, repository)
-    key = (idempotency_key or f"{repo.slug}:{payload.commit_sha}").strip()
+    default_key = f"{repo.slug}:{payload.commit_sha}"
+    if payload.model is not None:
+        model_digest = canonical_digest(payload.model.model_dump(exclude_none=True))
+        default_key += f":model:{model_digest.removeprefix('sha256:')[:16]}"
+    key = (idempotency_key or default_key).strip()
     if not key or len(key) > 255:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Idempotency-Key must be between 1 and 255 characters",
         )
 
+    model_metadata = (
+        payload.model.model_dump(exclude_none=True) if payload.model is not None else None
+    )
     result = await enqueue_scan(
         session,
         tenant_id=access.tenant.id,
@@ -275,6 +282,7 @@ async def create_scan(
         commit_sha=payload.commit_sha,
         idempotency_key=key,
         max_attempts=settings.worker_max_attempts,
+        model_metadata=model_metadata,
     )
     response.status_code = status.HTTP_201_CREATED if result.created else status.HTTP_200_OK
     return await _job_response(session, result.job, repo.slug)
@@ -862,7 +870,7 @@ async def _build_dashboard(
             invalid += 1
 
     llm_invocations = 0
-    model_counts: dict[tuple[str, str | None], int] = defaultdict(int)
+    model_counts: dict[tuple[str, str | None, str | None], int] = defaultdict(int)
     for evidence in evidence_rows:
         model = evidence.payload.get("model")
         if not isinstance(model, dict):
@@ -870,14 +878,19 @@ async def _build_dashboard(
         name = str(model.get("name") or "unknown")
         raw_digest = model.get("digest")
         digest = raw_digest if isinstance(raw_digest, str) else None
-        model_counts[(name, digest)] += 1
+        raw_policy = model.get("policy_version")
+        policy_version = raw_policy if isinstance(raw_policy, str) else None
+        model_counts[(name, digest, policy_version)] += 1
         if name != "not-invoked":
             llm_invocations += 1
     models = [
-        ModelUsage(name=name, digest=digest, scans=count)
-        for (name, digest), count in sorted(model_counts.items())
+        ModelUsage(name=name, digest=digest, policy_version=policy_version, scans=count)
+        for (name, digest, policy_version), count in sorted(
+            model_counts.items(),
+            key=lambda item: tuple("" if part is None else part for part in item[0]),
+        )
     ]
-    invoked_models = {(name, digest) for name, digest in model_counts if name != "not-invoked"}
+    invoked_models = {key for key in model_counts if key[0] != "not-invoked"}
     model_drift = len(invoked_models) > 1
 
     repository_risks: list[RepositoryRisk] = []

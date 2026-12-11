@@ -28,10 +28,10 @@ and service evidence uses the same canonical digest helpers as release receipts.
 | Component | Entry point | Responsibility |
 |-----------|-------------|----------------|
 | API | `security-service` | OpenAPI, JWT auth, tenant RBAC, queue submission, findings, overrides, evidence, dashboard |
-| Worker | `security-worker` | Claims queued jobs, scans a registered checkout, applies active overrides, stores SARIF blobs, findings, and evidence |
+| Worker | `security-worker` | Claims queued jobs, clones/checks out the queued commit, scans in the configured sandbox, runs optional Layer 4, stores SARIF blobs, findings, and evidence |
 | Admin CLI | `security-admin` / `python -m security_py.service` | Schema migrations, tenant creation, membership management |
 | Artifact storage | filesystem or S3 | Immutable SARIF/SBOM blobs referenced by digest; metadata stays in PostgreSQL |
-| Dashboard | `GET /dashboard/{tenant}` | Server-rendered HTML for risk, blocking findings, expiring overrides, evidence health |
+| Dashboard | `GET /dashboard/{tenant}` | Server-rendered HTML for risk, blocking findings, model drift, expiring overrides, evidence health |
 
 The API and worker are separate processes. Scale workers horizontally; each job
 is claimed by exactly one worker.
@@ -156,6 +156,50 @@ docker build -f docker/scanner.Dockerfile -t aida-scanner:local .
 
 Pin the image by digest and add SBOM/provenance steps in Phase 5.
 
+## Model metadata and drift
+
+Layer 4 metadata can reach the service in two ways:
+
+1. **Pipeline-declared.** A build pipeline that already ran an LLM reports the
+   model on scan submission:
+
+   ```json
+   {
+     "commit_sha": "0123456789abcdef...",
+     "model": {
+       "name": "deepseek-r1:14b",
+       "digest": "sha256:…",
+       "policy_version": "prompt-policy/2026-01",
+       "provider": "ollama",
+       "family": "qwen2",
+       "parameter_size": "14B",
+       "quantization": "Q4_K_M"
+     }
+   }
+   ```
+
+   Digests may be sent as bare 64-character hex or `sha256:<hex>`; both are
+   normalized. `model.name=not-invoked` must not carry a digest.
+
+2. **Worker-side Layer 4.** Set `LLM_ENABLED=true` and point `LLM_BASE_URL` at a
+   trusted Ollama server. After the deterministic/semantic/operational scan, the
+   worker resolves the configured model from Ollama's `/api/tags`, runs the
+   existing AI Auditor over the checkout, and records aggregate counts. The
+   model layer runs outside the Docker sandbox, so it works with either sandbox
+   backend; only source text is sent to Ollama, never executed.
+
+Evidence records the model name, SHA-256 digest, policy version, provider,
+family, parameter size, quantization, and an `ai` summary with source, status,
+file/attempt/response counts, and the maximum confidence. Prompts, completions,
+and source code are never stored in evidence, logs, or spans.
+
+Model drift is `true` when more than one invoked `(name, digest,
+policy_version)` tuple appears in tenant evidence. Changing the prompt policy
+therefore counts as drift even when the model weights are unchanged. If Ollama
+is unavailable the scan still succeeds; the model is recorded as `not-invoked`
+with `ai.status=unavailable`. `LLM_MAX_FILES` caps the number of files analyzed,
+and skipped files are counted in `ai.skipped_files`.
+
 ## Configuration
 
 All variables use the `SECURITY_SERVICE_` prefix.
@@ -196,6 +240,12 @@ All variables use the `SECURITY_SERVICE_` prefix.
 | `SANDBOX_MEMORY_MB` | `512` | Container memory limit |
 | `SANDBOX_CPUS` | `1.0` | Container CPU limit |
 | `SANDBOX_MAX_OUTPUT_BYTES` | `50000000` | Reject larger container output |
+| `LLM_ENABLED` | `false` | Run Layer 4 in the worker against Ollama |
+| `LLM_MODEL` | `deepseek-r1:14b` | Ollama model name; must exist in `/api/tags` |
+| `LLM_BASE_URL` | `http://127.0.0.1:11434` | Trusted Ollama base URL |
+| `LLM_TIMEOUT_SECONDS` | `60` | Per-request model timeout |
+| `LLM_MAX_FILES` | `25` | Maximum files sent to Layer 4 per scan |
+| `LLM_POLICY_VERSION` | — | Optional prompt/policy label stored in evidence |
 
 `SCAN_ROOT` is a hard boundary: repository creation and worker execution both
 reject paths that escape it, including symlink-resolved paths.
@@ -267,14 +317,18 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/auth/session \
 | `GET` | `/dashboard/{tenant}` | `dashboard:read` (cookie or bearer) |
 
 OpenAPI is served at `/docs` and `/openapi.json`. Repository creation accepts
-exactly one of `source_path` or `clone_url`.
+exactly one of `source_path` or `clone_url`. Scan submission accepts an optional
+`model` object as described in [Model metadata and drift](#model-metadata-and-drift).
 
 ### Idempotent scan submission
 
 `POST …/scans` accepts an optional `Idempotency-Key` header. If omitted, the key
-defaults to `{repository}:{commit_sha}`. The unique `(tenant_id,
-idempotency_key)` constraint makes duplicate submissions return the existing job
-with `200` instead of creating another scan; a newly created job returns `201`.
+defaults to `{repository}:{commit_sha}`, plus `:model:<fingerprint>` when a
+`model` object is supplied. The unique `(tenant_id, idempotency_key)` constraint
+makes duplicate submissions return the existing job with `200` instead of
+creating another scan; a newly created job returns `201`. Re-scanning one commit
+with two different models therefore creates two jobs unless the caller supplies
+the same explicit key.
 
 ## Queue and worker semantics
 
@@ -311,7 +365,8 @@ It records:
 - the re-derived decision (`BLOCK` for unsuppressed HIGH/CRITICAL,
   `MANUAL_REVIEW` for other findings, `APPROVE` when none remain);
 - the active override snapshot with owner, reason, ticket, and expiry;
-- scanner version and `model` metadata (`not-invoked` when Layer 4 is off);
+- scanner version, model identity/digest/policy, and aggregate Layer 4 counts
+  (`not-invoked` when Layer 4 is off);
 - a canonical `receipt_digest` over the payload.
 
 `GET …/receipts/{job_id}/verify` re-checks the digest, the derived decision, the
@@ -326,7 +381,7 @@ from findings rather than trusted.
 
 - risk by repository (active, blocking, suppressed, latest commit/decision);
 - unsuppressed HIGH/CRITICAL findings with commit, receipt ID, and remediation state;
-- model usage and drift across recorded evidence;
+- model usage and drift across recorded evidence, including policy versions;
 - overrides expiring within seven days;
 - evidence verification counts and LLM invocation counts.
 
@@ -364,9 +419,10 @@ uv run pytest tests/service -v
 
 The suite covers tenant isolation, RBAC boundaries, path confinement, the full
 queued-scan path, idempotent redelivery, stale-lock recovery, retry exhaustion,
-override lifecycle and expiry, dashboard aggregation, evidence tampering,
-artifact storage/download, SBOM upload, digest verification, repository cloning,
-workspace cleanup, Docker command hardening, and telemetry redaction.
+override lifecycle and expiry, dashboard aggregation, model metadata and drift,
+evidence tampering, artifact storage/download, SBOM upload, digest verification,
+repository cloning, workspace cleanup, Docker command hardening, and telemetry
+redaction.
 
 CI runs the same tests in a dedicated `service` job with a PostgreSQL 16 service
 container.
@@ -384,5 +440,10 @@ container.
   never pulls an image implicitly.
 - Artifact retention, deletion, and lifecycle policies are not automated yet.
   Back up `ARTIFACT_ROOT` or the S3 bucket together with PostgreSQL.
+- Pipeline-declared model metadata is an attestation: the service validates its
+  shape but cannot independently prove which model ran outside the worker. Use
+  `LLM_ENABLED=true` when the service must invoke and observe the model itself.
+- Drift only covers evidence recorded by this tenant; it is not a global model
+  registry.
 - Service evidence is a queryable operational proof, not a signature. Release
   receipts plus GitHub attestations remain the portable release proof.

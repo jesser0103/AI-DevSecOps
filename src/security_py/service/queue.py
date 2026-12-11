@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import case, select, update
 from sqlalchemy.exc import IntegrityError
@@ -39,6 +40,7 @@ async def enqueue_scan(
     commit_sha: str,
     idempotency_key: str,
     max_attempts: int = 3,
+    model_metadata: dict[str, Any] | None = None,
 ) -> EnqueueResult:
     """Create a queued job, reusing an existing job for the same key."""
     existing = await _find_by_key(session, tenant_id, idempotency_key)
@@ -52,6 +54,7 @@ async def enqueue_scan(
         status=STATUS_QUEUED,
         idempotency_key=idempotency_key,
         max_attempts=max_attempts,
+        model_metadata=model_metadata,
     )
     session.add(job)
     try:

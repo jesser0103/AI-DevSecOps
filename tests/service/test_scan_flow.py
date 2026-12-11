@@ -77,7 +77,9 @@ async def test_scan_end_to_end(service: ServiceContext, vulnerable_source) -> No
     assert data["repositories"][0]["last_scan_commit"] == job["commit_sha"]
     assert data["evidence"] == {"verified": 1, "invalid": 0}
     assert data["llm_invocations"] == 0
-    assert data["models"] == [{"name": "not-invoked", "digest": None, "scans": 1}]
+    assert data["models"] == [
+        {"name": "not-invoked", "digest": None, "policy_version": None, "scans": 1}
+    ]
     assert data["model_drift"] is False
     assert data["blocking_findings"][0]["receipt_id"] is not None
 

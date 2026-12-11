@@ -55,8 +55,18 @@ async def test_dashboard_reports_model_drift(service: ServiceContext, vulnerable
     assert data["llm_invocations"] == 2
     assert data["model_drift"] is True
     assert data["models"] == [
-        {"name": "deepseek-r1", "digest": "sha256:" + "1" * 64, "scans": 1},
-        {"name": "deepseek-r1", "digest": "sha256:" + "2" * 64, "scans": 1},
+        {
+            "name": "deepseek-r1",
+            "digest": "sha256:" + "1" * 64,
+            "policy_version": None,
+            "scans": 1,
+        },
+        {
+            "name": "deepseek-r1",
+            "digest": "sha256:" + "2" * 64,
+            "policy_version": None,
+            "scans": 1,
+        },
     ]
     assert data["evidence"] == {"verified": 2, "invalid": 0}
 

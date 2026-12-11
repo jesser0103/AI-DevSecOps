@@ -96,6 +96,12 @@ class ServiceSettings:
     sandbox_memory_mb: int = 512
     sandbox_cpus: float = 1.0
     sandbox_max_output_bytes: int = 50_000_000
+    llm_enabled: bool = False
+    llm_model: str = "deepseek-r1:14b"
+    llm_base_url: str = "http://127.0.0.1:11434"
+    llm_timeout_seconds: float = 60.0
+    llm_max_files: int = 25
+    llm_policy_version: str | None = None
 
     @property
     def normalized_database_url(self) -> str:
@@ -162,6 +168,12 @@ class ServiceSettings:
             sandbox_memory_mb=_env_int("SANDBOX_MEMORY_MB", 512),
             sandbox_cpus=_env_float("SANDBOX_CPUS", 1.0),
             sandbox_max_output_bytes=_env_int("SANDBOX_MAX_OUTPUT_BYTES", 50_000_000),
+            llm_enabled=_env_bool("LLM_ENABLED", False),
+            llm_model=_env("LLM_MODEL", "deepseek-r1:14b") or "deepseek-r1:14b",
+            llm_base_url=_env("LLM_BASE_URL", "http://127.0.0.1:11434") or "http://127.0.0.1:11434",
+            llm_timeout_seconds=_env_float("LLM_TIMEOUT_SECONDS", 60.0),
+            llm_max_files=_env_int("LLM_MAX_FILES", 25),
+            llm_policy_version=_env("LLM_POLICY_VERSION"),
         )
         settings.validate()
         return settings
@@ -209,6 +221,18 @@ class ServiceSettings:
             raise ConfigurationError("SANDBOX_CPUS must be positive")
         if self.sandbox_max_output_bytes <= 0:
             raise ConfigurationError("SANDBOX_MAX_OUTPUT_BYTES must be positive")
+        if self.llm_timeout_seconds <= 0:
+            raise ConfigurationError("LLM_TIMEOUT_SECONDS must be positive")
+        if self.llm_max_files <= 0:
+            raise ConfigurationError("LLM_MAX_FILES must be positive")
+        if not self.llm_model.strip() or len(self.llm_model) > 120:
+            raise ConfigurationError("LLM_MODEL must be between 1 and 120 characters")
+        if self.llm_policy_version is not None and (
+            not self.llm_policy_version.strip() or len(self.llm_policy_version) > 120
+        ):
+            raise ConfigurationError("LLM_POLICY_VERSION must be between 1 and 120 characters")
+        if self.llm_enabled and not self.llm_base_url.startswith(("https://", "http://")):
+            raise ConfigurationError("LLM_BASE_URL must be an http(s) URL")
 
     def resolve_scan_path(self, source_path: str) -> Path:
         """Resolve a repository path and require it to stay under ``scan_root``."""

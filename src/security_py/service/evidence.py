@@ -22,6 +22,7 @@ from typing import Any
 from ..receipts.receipt import compute_receipt_digest
 from ..types.violations import Severity
 from .artifacts import ARTIFACT_KINDS
+from .llm import NOT_INVOKED_MODEL, AIAuditSummary, ModelMetadata
 
 EVIDENCE_SCHEMA_VERSION = "scan-evidence/1.0"
 ALLOWED_DECISIONS = frozenset({"APPROVE", "MANUAL_REVIEW", "BLOCK"})
@@ -76,11 +77,18 @@ def build_scan_evidence(
     overrides: Sequence[Mapping[str, Any]],
     scanner_version: str,
     artifacts: Sequence[Mapping[str, Any]] = (),
+    model: Mapping[str, Any] | None = None,
+    ai: Mapping[str, Any] | None = None,
     created_at: datetime | None = None,
 ) -> dict[str, Any]:
     """Build the immutable evidence document for one queued scan."""
     timestamp = (created_at or datetime.now(UTC)).isoformat(timespec="seconds")
     decision = derive_decision(findings)
+    model_metadata = ModelMetadata.from_mapping(model) if model is not None else NOT_INVOKED_MODEL
+    ai_summary = AIAuditSummary.from_mapping(ai) if ai is not None else AIAuditSummary()
+    layers = ["deterministic", "semantic", "operational"]
+    if model_metadata.invoked:
+        layers.append("ai")
     payload: dict[str, Any] = {
         "schema_version": EVIDENCE_SCHEMA_VERSION,
         "tenant_id": tenant_id,
@@ -91,13 +99,10 @@ def build_scan_evidence(
         "scanner": {
             "name": "security_py",
             "version": scanner_version,
-            "layers": ["deterministic", "semantic", "operational"],
+            "layers": layers,
         },
-        "model": {
-            "name": "not-invoked",
-            "digest": None,
-            "policy_version": None,
-        },
+        "model": model_metadata.as_evidence(),
+        "ai": ai_summary.as_evidence(),
         "counts": severity_counts(findings),
         "findings": [dict(finding) for finding in findings],
         "findings_digest": canonical_digest([dict(finding) for finding in findings]),
@@ -207,6 +212,18 @@ def verify_scan_evidence(
                 errors.append(f"artifacts[{index}].size_bytes must be a non-negative integer")
         if sarif_artifact_digests and payload.get("sarif_digest") not in sarif_artifact_digests:
             errors.append("sarif_digest does not match the stored SARIF artifact")
+
+    if "model" in payload:
+        try:
+            ModelMetadata.from_mapping(payload["model"])
+        except (TypeError, ValueError) as exc:
+            errors.append(str(exc))
+
+    if "ai" in payload:
+        try:
+            AIAuditSummary.from_mapping(payload["ai"])
+        except (TypeError, ValueError) as exc:
+            errors.append(str(exc))
 
     expected_decision = derive_decision(findings)
     if payload.get("decision") != expected_decision:

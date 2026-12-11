@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..service.llm import normalize_digest
+
 _SUPPORTED_REMEDIATION = Literal["open", "in_progress", "fixed", "accepted"]
 
 
@@ -42,8 +44,34 @@ class RepositoryResponse(BaseModel):
     created_at: datetime
 
 
+class ModelMetadataInput(BaseModel):
+    """Model identity supplied by a pipeline that already ran Layer 4."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    digest: str | None = None
+    policy_version: str | None = Field(default=None, min_length=1, max_length=120)
+    provider: str | None = Field(default=None, min_length=1, max_length=60)
+    family: str | None = Field(default=None, min_length=1, max_length=60)
+    parameter_size: str | None = Field(default=None, min_length=1, max_length=40)
+    quantization: str | None = Field(default=None, min_length=1, max_length=60)
+
+    @field_validator("digest")
+    @classmethod
+    def _normalize_digest(cls, value: str | None) -> str | None:
+        return normalize_digest(value, field_name="model.digest")
+
+    @model_validator(mode="after")
+    def _not_invoked_has_no_digest(self) -> ModelMetadataInput:
+        if self.name == "not-invoked" and self.digest is not None:
+            raise ValueError("model.digest must be null when the model is not invoked")
+        return self
+
+
 class ScanCreate(BaseModel):
     commit_sha: str = Field(min_length=7, max_length=64, pattern=r"^[0-9a-fA-F]+$")
+    model: ModelMetadataInput | None = None
 
     @field_validator("commit_sha")
     @classmethod
@@ -167,6 +195,7 @@ class BlockingFinding(BaseModel):
 class ModelUsage(BaseModel):
     name: str
     digest: str | None = None
+    policy_version: str | None = None
     scans: int
 
 

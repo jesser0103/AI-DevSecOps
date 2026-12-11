@@ -15,22 +15,7 @@ from ..core.suppressions import rule_id_for_violation
 from ..reporters.sarif import to_sarif
 from ..types.violations import ScanContext, SecurityViolation, Severity
 from .evidence import canonical_digest, derive_decision, severity_counts
-
-EXCLUDED_DIRECTORIES = frozenset(
-    {
-        ".git",
-        ".hg",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".venv",
-        "__pycache__",
-        "build",
-        "dist",
-        "node_modules",
-        "venv",
-    }
-)
+from .source_files import iter_python_files
 
 
 @dataclass(frozen=True)
@@ -44,21 +29,6 @@ class ScanOutcome:
     decision: str
     counts: dict[str, int]
     scan_duration_ms: float
-
-
-def _iter_python_files(root: Path, max_file_bytes: int) -> list[Path]:
-    files: list[Path] = []
-    for path in root.rglob("*.py"):
-        relative = path.relative_to(root)
-        if any(part in EXCLUDED_DIRECTORIES for part in relative.parts):
-            continue
-        try:
-            if path.stat().st_size > max_file_bytes:
-                continue
-        except OSError:
-            continue
-        files.append(path)
-    return sorted(files, key=lambda item: item.relative_to(root).as_posix())
 
 
 def _fingerprint(rule_id: str, file_path: str, line: int) -> str:
@@ -95,7 +65,7 @@ def _source_tree_digest(root: Path, files: list[Path]) -> str:
 
 def scan_path(root: Path, *, max_file_bytes: int = 1_000_000) -> ScanOutcome:
     """Scan a checkout with the deterministic, semantic, and operational layers."""
-    files = _iter_python_files(root, max_file_bytes)
+    files = iter_python_files(root, max_file_bytes)
     validator = SecurityValidator(
         ValidatorConfig(
             enable_ai_auditor=False,

@@ -94,13 +94,17 @@ class ServiceContext:
         commit_sha: str = "a" * 40,
         subject: str = "dev-user",
         idempotency_key: str | None = None,
+        model: dict[str, Any] | None = None,
     ) -> httpx.Response:
         headers = self.headers(subject)
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
+        body: dict[str, Any] = {"commit_sha": commit_sha}
+        if model is not None:
+            body["model"] = model
         return await self.client.post(
             f"/api/v1/tenants/{self.tenant}/repositories/{repository}/scans",
-            json={"commit_sha": commit_sha},
+            json=body,
             headers=headers,
         )
 

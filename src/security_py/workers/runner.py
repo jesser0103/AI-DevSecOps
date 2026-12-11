@@ -26,6 +26,7 @@ from ..service.artifacts import (
 from ..service.config import ServiceSettings
 from ..service.db import create_engine, create_session_factory
 from ..service.evidence import build_scan_evidence, verify_scan_evidence
+from ..service.llm import resolve_scan_model
 from ..service.models import Artifact, Evidence, Finding, Override, Repository, ScanJob
 from ..service.queue import (
     STATUS_SUCCEEDED,
@@ -171,6 +172,11 @@ class ScanWorker:
         )
         try:
             outcome = await self._sandbox.scan(workspace.root)
+            resolved_model = await resolve_scan_model(
+                root=workspace.root,
+                settings=self._settings,
+                declared=job.model_metadata,
+            )
         finally:
             await workspace.aclose()
 
@@ -210,6 +216,8 @@ class ScanWorker:
             overrides=applied,
             scanner_version=_scanner_version(),
             artifacts=[artifact_descriptor],
+            model=resolved_model.model.as_evidence(),
+            ai=resolved_model.ai.as_evidence(),
         )
         verification = verify_scan_evidence(evidence_payload)
         if not verification.valid:
