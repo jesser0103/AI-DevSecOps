@@ -79,6 +79,10 @@ class ServiceSettings:
     otel_enabled: bool = False
     otel_service_name: str = "ai-devsecops-service"
     otel_exporter_endpoint: str | None = None
+    metrics_enabled: bool = False
+    metrics_token: str | None = None
+    worker_metrics_address: str = "127.0.0.1"
+    worker_metrics_port: int = 9101
     artifact_backend: str = "filesystem"
     artifact_root: Path = Path("artifacts")
     s3_bucket: str | None = None
@@ -151,6 +155,10 @@ class ServiceSettings:
             otel_service_name=_env("OTEL_SERVICE_NAME", "ai-devsecops-service")
             or "ai-devsecops-service",
             otel_exporter_endpoint=_env("OTEL_EXPORTER_ENDPOINT"),
+            metrics_enabled=_env_bool("METRICS_ENABLED", False),
+            metrics_token=_env("METRICS_TOKEN"),
+            worker_metrics_address=_env("WORKER_METRICS_ADDRESS", "127.0.0.1") or "127.0.0.1",
+            worker_metrics_port=_env_int("WORKER_METRICS_PORT", 9101),
             artifact_backend=(_env("ARTIFACT_BACKEND", "filesystem") or "filesystem").lower(),
             artifact_root=Path(_env("ARTIFACT_ROOT", "artifacts") or "artifacts").expanduser(),
             s3_bucket=_env("S3_BUCKET"),
@@ -233,6 +241,12 @@ class ServiceSettings:
             raise ConfigurationError("LLM_POLICY_VERSION must be between 1 and 120 characters")
         if self.llm_enabled and not self.llm_base_url.startswith(("https://", "http://")):
             raise ConfigurationError("LLM_BASE_URL must be an http(s) URL")
+        if self.metrics_token is not None and len(self.metrics_token) < 16:
+            raise ConfigurationError("METRICS_TOKEN must be at least 16 characters")
+        if not self.worker_metrics_address.strip():
+            raise ConfigurationError("WORKER_METRICS_ADDRESS must not be blank")
+        if not 1 <= self.worker_metrics_port <= 65535:
+            raise ConfigurationError("WORKER_METRICS_PORT must be between 1 and 65535")
 
     def resolve_scan_path(self, source_path: str) -> Path:
         """Resolve a repository path and require it to stay under ``scan_root``."""

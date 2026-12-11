@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+import secrets
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from typing import cast
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import FastAPI, HTTPException, Request, Response, status
+from prometheus_client import CONTENT_TYPE_LATEST
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..service.artifacts import create_artifact_store
 from ..service.bootstrap import run_migrations
 from ..service.config import ServiceSettings
 from ..service.db import create_engine, create_session_factory
+from ..service.metrics import ServiceMetrics, refresh_queue_metrics
 from ..service.telemetry import configure_telemetry
 from .routes import page_router, router
 
@@ -74,8 +78,65 @@ def create_app(settings: ServiceSettings | None = None) -> FastAPI:
         ),
         lifespan=lifespan,
     )
+    service_metrics = ServiceMetrics()
+    application.state.metrics = service_metrics
+
+    @application.middleware("http")
+    async def http_metrics(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if request.url.path == "/metrics":
+            return await call_next(request)
+        started = time.perf_counter()
+        status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            return response
+        finally:
+            route = request.scope.get("route")
+            route_path = getattr(route, "path", "unmatched")
+            service_metrics.http_requests.labels(
+                method=request.method,
+                route=route_path,
+                status=str(status_code),
+            ).inc()
+            service_metrics.http_duration.labels(
+                method=request.method,
+                route=route_path,
+            ).observe(time.perf_counter() - started)
+
     application.include_router(router)
     application.include_router(page_router)
+
+    @application.get("/metrics", include_in_schema=False)
+    async def metrics(request: Request) -> Response:
+        if not resolved.metrics_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Metrics are disabled",
+            )
+        if resolved.metrics_token is not None:
+            expected = f"Bearer {resolved.metrics_token}"
+            supplied = request.headers.get("authorization", "")
+            if not secrets.compare_digest(supplied, expected):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Metrics authorization required",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        sessions = cast(
+            async_sessionmaker[AsyncSession],
+            request.app.state.session_factory,
+        )
+        try:
+            async with sessions() as session:
+                await refresh_queue_metrics(session, service_metrics)
+        except Exception:
+            service_metrics.scrape_errors.inc()
+            logger.exception("Unable to refresh queue metrics")
+        return Response(content=service_metrics.render(), media_type=CONTENT_TYPE_LATEST)
 
     @application.get("/healthz", tags=["health"])
     async def healthz() -> dict[str, str]:

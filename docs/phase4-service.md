@@ -223,6 +223,10 @@ All variables use the `SECURITY_SERVICE_` prefix.
 | `OTEL_ENABLED` | `false` | Installs the OpenTelemetry tracer provider |
 | `OTEL_SERVICE_NAME` | `ai-devsecops-service` | `service.name` resource attribute |
 | `OTEL_EXPORTER_ENDPOINT` | — | OTLP/HTTP traces endpoint; spans are dropped when unset |
+| `METRICS_ENABLED` | `false` | Exposes `/metrics` on the API and starts the worker metrics server |
+| `METRICS_TOKEN` | — | Optional scrape bearer token, at least 16 characters |
+| `WORKER_METRICS_ADDRESS` | `127.0.0.1` | Worker metrics bind address; keep it on a private interface |
+| `WORKER_METRICS_PORT` | `9101` | Worker metrics port; use a distinct port per worker on one host |
 | `ARTIFACT_BACKEND` | `filesystem` | `filesystem` or `s3` |
 | `ARTIFACT_ROOT` | `artifacts` | Filesystem backend root; created on startup |
 | `S3_BUCKET` | — | Required when `ARTIFACT_BACKEND=s3` |
@@ -419,6 +423,68 @@ Never add source snippets, diffs, prompts, model responses, tokens, or
 credentials to span attributes. The sanitizer is a safety net, not permission to
 log sensitive data.
 
+## Prometheus metrics and observability stack
+
+`METRICS_ENABLED=true` exposes `GET /metrics` on the API. If `METRICS_TOKEN` is
+set, scrapers must send `Authorization: Bearer <token>`; otherwise the endpoint
+is unauthenticated, so bind the API to an internal interface. The endpoint
+returns the Prometheus text format and refreshes database-backed gauges from
+PostgreSQL on every scrape. If the database is unreachable, process metrics are
+still returned and `security_metrics_scrape_errors_total` increments.
+
+The worker exposes its own registry on `WORKER_METRICS_ADDRESS:WORKER_METRICS_PORT`
+when metrics are enabled. Give every worker on a host a unique port.
+
+| Metric | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `security_scan_submissions_total` | counter | `tenant`, `result` | API submissions, split into `created` and `duplicate` |
+| `security_scan_attempts_total` | counter | `outcome` | Worker attempts: `succeeded`, `retry`, or `failed` |
+| `security_scan_completions_total` | counter | `decision` | Completed scans by derived decision |
+| `security_scan_duration_seconds` | histogram | — | Worker processing time per claimed job |
+| `security_scan_findings_total` | counter | `severity` | Findings recorded by completed scans |
+| `security_evidence_verifications_total` | counter | `source`, `valid` | API and worker evidence checks |
+| `security_artifacts_stored_total` | counter | `kind`, `backend` | SARIF/SBOM artifacts written |
+| `security_artifact_bytes_total` | counter | `kind`, `backend` | Artifact bytes written |
+| `security_artifact_digest_mismatches_total` | counter | — | Downloads that failed digest verification |
+| `security_scan_queue_jobs` | gauge | `status` | Jobs by current DB status, refreshed on scrape |
+| `security_scan_queue_oldest_seconds` | gauge | — | Age of the oldest queued job |
+| `security_stale_jobs_recovered_total` | counter | — | Expired worker locks recovered |
+| `security_http_requests_total` | counter | `method`, `route`, `status` | API requests by normalized route |
+| `security_http_request_duration_seconds` | histogram | `method`, `route` | API request duration |
+
+Routes use the FastAPI template (`/api/v1/tenants/{tenant}/...`), not raw URLs,
+so tenant and repository identifiers do not explode label cardinality. Labels
+never include code, prompts, completions, credentials, tokens, file contents,
+or query strings.
+
+A local stack is provided under `docker/observability`:
+
+```bash
+docker compose -f docker/observability/compose.yaml up -d
+```
+
+It starts Prometheus (`http://127.0.0.1:9090`), Grafana
+(`http://127.0.0.1:3000`, default `admin` / `change-me`), Jaeger
+(`http://127.0.0.1:16686`), and an OpenTelemetry collector on ports `4317`
+(gRPC) and `4318` (HTTP). The bundled dashboard covers queue depth, oldest
+queued age, throughput, scan latency, findings by severity, evidence failures,
+HTTP latency/5xx rate, artifact bytes, and stale locks.
+
+Point the API at the collector to ship spans:
+
+```bash
+export SECURITY_SERVICE_OTEL_ENABLED=true
+export SECURITY_SERVICE_OTEL_EXPORTER_ENDPOINT=http://127.0.0.1:4318/v1/traces
+export SECURITY_SERVICE_METRICS_ENABLED=true
+export SECURITY_SERVICE_METRICS_TOKEN="$(openssl rand -hex 24)"
+```
+
+Prometheus scrapes `host.docker.internal:8080` and `host.docker.internal:9101`
+by default. If you set `METRICS_TOKEN`, add the same bearer credentials to
+`docker/observability/prometheus.yml`. In production, terminate TLS in front of
+Grafana, keep the worker metrics port on a private network, and back up the
+`prometheus-data` volume.
+
 ## Tests
 
 ```bash
@@ -438,8 +504,8 @@ queued-scan path, idempotent redelivery, stale-lock recovery, retry exhaustion,
 override lifecycle and expiry, dashboard aggregation, model metadata and drift,
 member management and last-administrator protection, dashboard CSRF, evidence
 tampering, artifact storage/download, SBOM upload, digest verification,
-repository cloning, workspace cleanup, Docker command hardening, and telemetry
-redaction.
+repository cloning, workspace cleanup, Prometheus metrics and queue gauges,
+Docker command hardening, and telemetry redaction.
 
 CI runs the same tests in a dedicated `service` job with a PostgreSQL 16 service
 container.
@@ -457,6 +523,12 @@ container.
   never pulls an image implicitly.
 - Artifact retention, deletion, and lifecycle policies are not automated yet.
   Back up `ARTIFACT_ROOT` or the S3 bucket together with PostgreSQL.
+- `/metrics` is unauthenticated unless `METRICS_TOKEN` is set. The worker metrics
+  server has no authentication or TLS; keep it on a private interface and put
+  TLS and access control in front of Grafana and Prometheus.
+- Prometheus and Grafana are provided as a local stack, not a managed
+  production monitoring service. Alert rules, long-term storage, and backup
+  automation are deployment-specific.
 - Pipeline-declared model metadata is an attestation: the service validates its
   shape but cannot independently prove which model ran outside the worker. Use
   `LLM_ENABLED=true` when the service must invoke and observe the model itself.

@@ -27,6 +27,7 @@ from security_py.service.models import Membership, Tenant
 from security_py.workers.runner import ScanWorker
 
 TEST_SECRET = "unit-test-secret-" + "0" * 32
+TEST_METRICS_TOKEN = "unit-test-metrics-token"
 
 ROLE_BY_SUBJECT = {
     "dev-user": "developer",
@@ -110,7 +111,11 @@ class ServiceContext:
 
     async def run_worker(self, *, times: int = 1) -> bool:
         processed = 0
-        worker = ScanWorker(self.settings, worker_id="test-worker")
+        worker = ScanWorker(
+            self.settings,
+            worker_id="test-worker",
+            metrics=self.app.state.metrics,
+        )
         try:
             for _ in range(times):
                 if await worker.run_once():
@@ -143,6 +148,8 @@ async def service(tmp_path: Path) -> AsyncIterator[ServiceContext]:
         max_artifact_bytes=1_000_000,
         workspace_root=tmp_path / "workspaces",
         allow_local_git=True,
+        metrics_enabled=True,
+        metrics_token=TEST_METRICS_TOKEN,
     )
     app = create_app(settings)
 

@@ -48,6 +48,7 @@ service = [
     "opentelemetry-exporter-otlp>=1.25.0",
     "opentelemetry-instrumentation-fastapi>=0.46b0",
     "opentelemetry-sdk>=1.25.0",
+    "prometheus-client>=0.20.0",
     "pyjwt[crypto]>=2.8.0",
     "sqlalchemy[asyncio]>=2.0.30",
     "uvicorn[standard]>=0.30.0",

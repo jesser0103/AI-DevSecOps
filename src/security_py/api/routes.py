@@ -42,6 +42,7 @@ from . import csrf
 from .deps import (
     ArtifactStoreDep,
     DashboardPrincipalDep,
+    MetricsDep,
     PrincipalDep,
     SessionDep,
     SettingsDep,
@@ -480,6 +481,7 @@ async def create_scan(
     session: SessionDep,
     settings: SettingsDep,
     access: ScanCreateAccess,
+    metrics: MetricsDep,
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> ScanJobResponse:
     repo = await resolve_repository(session, access, repository)
@@ -507,6 +509,10 @@ async def create_scan(
         model_metadata=model_metadata,
     )
     response.status_code = status.HTTP_201_CREATED if result.created else status.HTTP_200_OK
+    metrics.scan_submissions.labels(
+        tenant=access.tenant.slug,
+        result="created" if result.created else "duplicate",
+    ).inc()
     return await _job_response(session, result.job, repo.slug)
 
 
@@ -809,10 +815,15 @@ async def verify_receipt(
     job_id: uuid.UUID,
     session: SessionDep,
     access: ReceiptRead,
+    metrics: MetricsDep,
 ) -> VerifyResponse:
     evidence = await _evidence_for_job(session, access.tenant.id, job_id)
     expected = _sorted_finding_dicts(await _scan_findings(session, job_id))
     result = verify_scan_evidence(evidence.payload, expected_findings=expected)
+    metrics.evidence_verifications.labels(
+        source="api",
+        valid=str(result.valid).lower(),
+    ).inc()
     return VerifyResponse(valid=result.valid, decision=result.decision, errors=result.errors)
 
 
@@ -896,6 +907,7 @@ async def download_artifact(
     session: SessionDep,
     store: ArtifactStoreDep,
     access: ReceiptRead,
+    metrics: MetricsDep,
 ) -> Response:
     artifact = await session.scalar(
         select(Artifact).where(
@@ -913,6 +925,7 @@ async def download_artifact(
             detail="Artifact content is missing from storage",
         ) from exc
     if digest_bytes(content) != artifact.digest:
+        metrics.artifact_digest_mismatches.inc()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Artifact content failed digest verification",
@@ -940,6 +953,7 @@ async def upload_artifact(
     settings: SettingsDep,
     store: ArtifactStoreDep,
     access: ScanCreateAccess,
+    metrics: MetricsDep,
     kind: Annotated[str, Query(pattern=r"^sbom$")] = "sbom",
 ) -> ArtifactResponse:
     """Attach an SBOM produced by a build job to a scan.
@@ -1038,6 +1052,8 @@ async def upload_artifact(
             detail=f"A {kind} artifact already exists for this scan",
         ) from None
     await session.refresh(artifact)
+    metrics.artifacts_stored.labels(kind=kind, backend=settings.artifact_backend).inc()
+    metrics.artifact_bytes.labels(kind=kind, backend=settings.artifact_backend).inc(len(content))
     return _artifact_response(
         artifact,
         tenant_slug=access.tenant.slug,

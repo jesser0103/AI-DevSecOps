@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..service.artifacts import ArtifactStore
 from ..service.auth import AuthenticationError, Principal, authenticate_token
 from ..service.config import ServiceSettings
+from ..service.metrics import ServiceMetrics
 from ..service.models import Membership, Repository, Tenant
 from ..service.rbac import Permission, Role, has_permission, parse_role
 
@@ -55,6 +56,13 @@ def get_artifact_store(request: Request) -> ArtifactStore:
 
 
 ArtifactStoreDep = Annotated[ArtifactStore, Depends(get_artifact_store)]
+
+
+def get_metrics(request: Request) -> ServiceMetrics:
+    return cast(ServiceMetrics, request.app.state.metrics)
+
+
+MetricsDep = Annotated[ServiceMetrics, Depends(get_metrics)]
 
 
 async def principal_from_token(token: str, settings: ServiceSettings) -> Principal:

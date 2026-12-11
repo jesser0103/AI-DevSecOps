@@ -6,18 +6,33 @@ import argparse
 import asyncio
 import logging
 import signal
+from wsgiref.simple_server import WSGIServer
 
 from ..service.config import ServiceSettings
+from ..service.metrics import start_worker_metrics_server
 from .runner import ScanWorker
 
 
 async def _run(settings: ServiceSettings, *, once: bool, worker_id: str | None) -> None:
     worker = ScanWorker(settings, worker_id=worker_id)
+    metrics_server: WSGIServer | None = None
     try:
         if once:
             processed = await worker.run_once()
             print(f"processed={str(processed).lower()} worker={worker.worker_id}")
             return
+
+        if settings.metrics_enabled:
+            metrics_server = start_worker_metrics_server(
+                address=settings.worker_metrics_address,
+                port=settings.worker_metrics_port,
+                metrics=worker.metrics,
+            )
+            logging.getLogger(__name__).info(
+                "Worker metrics on http://%s:%d/metrics",
+                settings.worker_metrics_address,
+                settings.worker_metrics_port,
+            )
 
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -29,6 +44,9 @@ async def _run(settings: ServiceSettings, *, once: bool, worker_id: str | None) 
                 pass
         await worker.run_forever(stop)
     finally:
+        if metrics_server is not None:
+            metrics_server.shutdown()
+            metrics_server.server_close()
         await worker.close()
 
 

@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import socket
+import time
 import uuid
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
@@ -27,6 +28,7 @@ from ..service.config import ServiceSettings
 from ..service.db import create_engine, create_session_factory
 from ..service.evidence import build_scan_evidence, verify_scan_evidence
 from ..service.llm import resolve_scan_model
+from ..service.metrics import ServiceMetrics
 from ..service.models import Artifact, Evidence, Finding, Override, Repository, ScanJob
 from ..service.queue import (
     STATUS_SUCCEEDED,
@@ -57,13 +59,20 @@ def default_worker_id() -> str:
 class ScanWorker:
     """Claims queued scans, runs the scanner, and stores findings and evidence."""
 
-    def __init__(self, settings: ServiceSettings, *, worker_id: str | None = None) -> None:
+    def __init__(
+        self,
+        settings: ServiceSettings,
+        *,
+        worker_id: str | None = None,
+        metrics: ServiceMetrics | None = None,
+    ) -> None:
         self._settings = settings
         self._worker_id = worker_id or default_worker_id()
         self._engine: AsyncEngine = create_engine(settings)
         self._sessions: async_sessionmaker[AsyncSession] = create_session_factory(self._engine)
         self._artifacts: ArtifactStore = create_artifact_store(settings)
         self._sandbox: Sandbox = create_sandbox(settings)
+        self._metrics = metrics if metrics is not None else ServiceMetrics()
         if settings.otel_enabled:
             configure_telemetry(settings)
         self._tracer = trace.get_tracer("security_py.worker")
@@ -71,6 +80,10 @@ class ScanWorker:
     @property
     def worker_id(self) -> str:
         return self._worker_id
+
+    @property
+    def metrics(self) -> ServiceMetrics:
+        return self._metrics
 
     async def close(self) -> None:
         await self._engine.dispose()
@@ -81,10 +94,12 @@ class ScanWorker:
         Returns True when a job was claimed, False when the queue is empty.
         """
         async with self._sessions() as session:
-            await recover_stale_jobs(
+            recovered = await recover_stale_jobs(
                 session,
                 visibility_timeout_seconds=self._settings.worker_visibility_timeout_seconds,
             )
+            if recovered:
+                self._metrics.stale_jobs_recovered.inc(recovered)
             job = await claim_job(
                 session,
                 worker_id=self._worker_id,
@@ -94,6 +109,9 @@ class ScanWorker:
                 return False
 
             job_id = job.id
+            attempts = job.attempts
+            max_attempts = job.max_attempts
+            started = time.perf_counter()
             try:
                 with self._tracer.start_as_current_span("scan.process") as span:
                     span.set_attributes(
@@ -101,7 +119,7 @@ class ScanWorker:
                             {
                                 "scan.job_id": str(job_id),
                                 "worker.id": self._worker_id,
-                                "scan.attempt": job.attempts,
+                                "scan.attempt": attempts,
                             }
                         )
                     )
@@ -112,6 +130,7 @@ class ScanWorker:
                         span.set_status(Status(StatusCode.ERROR, "scan failed"))
                         raise
                     span.set_status(Status(StatusCode.OK))
+                self._metrics.scan_attempts.labels(outcome="succeeded").inc()
             except Exception as exc:
                 await session.rollback()
                 logger.exception("Scan job %s failed", job_id)
@@ -120,6 +139,10 @@ class ScanWorker:
                     job_id,
                     f"{type(exc).__name__}: {exc}",
                 )
+                outcome = "failed" if attempts >= max_attempts else "retry"
+                self._metrics.scan_attempts.labels(outcome=outcome).inc()
+            finally:
+                self._metrics.scan_duration.observe(time.perf_counter() - started)
             return True
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
@@ -151,12 +174,14 @@ class ScanWorker:
         existing = await session.scalar(select(Evidence).where(Evidence.scan_job_id == job.id))
         if existing is not None:
             # A retry after a partial failure must not create a second evidence row.
+            decision = str(existing.decision)
             job.status = STATUS_SUCCEEDED
             job.error = None
             job.locked_at = None
             job.locked_by = None
             job.updated_at = datetime.now(UTC)
             await session.commit()
+            self._metrics.scan_completions.labels(decision=decision).inc()
             return
 
         repository = await session.get(Repository, job.repository_id)
@@ -220,6 +245,10 @@ class ScanWorker:
             ai=resolved_model.ai.as_evidence(),
         )
         verification = verify_scan_evidence(evidence_payload)
+        self._metrics.evidence_verifications.labels(
+            source="worker",
+            valid=str(verification.valid).lower(),
+        ).inc()
         if not verification.valid:
             raise RuntimeError(
                 "Generated evidence failed self-verification: " + "; ".join(verification.errors)
@@ -293,6 +322,17 @@ class ScanWorker:
         job.locked_by = None
         job.updated_at = now
         await session.commit()
+        self._metrics.scan_completions.labels(decision=str(evidence_payload["decision"])).inc()
+        for finding in findings:
+            self._metrics.findings.labels(severity=str(finding["severity"])).inc()
+        self._metrics.artifacts_stored.labels(
+            kind="sarif",
+            backend=self._settings.artifact_backend,
+        ).inc()
+        self._metrics.artifact_bytes.labels(
+            kind="sarif",
+            backend=self._settings.artifact_backend,
+        ).inc(len(sarif_bytes))
 
     async def _active_overrides(
         self,
