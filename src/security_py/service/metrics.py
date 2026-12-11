@@ -23,9 +23,21 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import ScanJob
-from .queue import STATUS_FAILED, STATUS_QUEUED, STATUS_RUNNING, STATUS_SUCCEEDED
+from .queue import (
+    STATUS_CANCELLED,
+    STATUS_FAILED,
+    STATUS_QUEUED,
+    STATUS_RUNNING,
+    STATUS_SUCCEEDED,
+)
 
-SCAN_STATUSES: Final = (STATUS_QUEUED, STATUS_RUNNING, STATUS_SUCCEEDED, STATUS_FAILED)
+SCAN_STATUSES: Final = (
+    STATUS_QUEUED,
+    STATUS_RUNNING,
+    STATUS_SUCCEEDED,
+    STATUS_FAILED,
+    STATUS_CANCELLED,
+)
 _DURATION_BUCKETS: Final = (
     0.05,
     0.1,
@@ -106,6 +118,12 @@ class ServiceMetrics:
             "Expired worker locks requeued or failed.",
             registry=self.registry,
         )
+        self.scan_cancellations = Counter(
+            "security_scan_cancellations_total",
+            "Scan cancellation outcomes.",
+            ("tenant", "result"),
+            registry=self.registry,
+        )
         self.queue_jobs = Gauge(
             "security_scan_queue_jobs",
             "Scan jobs by current status, refreshed on scrape.",
@@ -135,6 +153,11 @@ class ServiceMetrics:
         self.scrape_errors = Counter(
             "security_metrics_scrape_errors_total",
             "Metrics scrapes that could not refresh database gauges.",
+            registry=self.registry,
+        )
+        self.http_rate_limited = Counter(
+            "security_http_rate_limited_total",
+            "HTTP requests rejected by the in-process rate limiter.",
             registry=self.registry,
         )
 

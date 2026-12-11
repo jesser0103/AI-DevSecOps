@@ -326,8 +326,11 @@ through the API or CSRF-protected dashboard forms, and the last administrator
 cannot be removed or demoted. Prometheus metrics cover submissions, queue
 depth, attempts, duration, findings, evidence checks, HTTP traffic, and
 artifacts; `docker/observability` ships Prometheus, Grafana, Jaeger, and an
-OpenTelemetry collector. CI runs the service suite in a dedicated PostgreSQL
-job.
+OpenTelemetry collector. Operational hardening adds cooperative scan
+cancellation, JWT revocation by `jti`, per-host and per-credential rate limiting,
+offset pagination for every collection endpoint, and an explicit
+`security-admin prune-artifacts` retention command. CI runs the service suite in
+a dedicated PostgreSQL job.
 
 ## Phase 5 — Containerize, Then Deploy to Kubernetes
 

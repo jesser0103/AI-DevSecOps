@@ -75,6 +75,10 @@ class ServiceSettings:
     worker_poll_seconds: float = 2.0
     worker_visibility_timeout_seconds: int = 300
     worker_max_attempts: int = 3
+    rate_limit_enabled: bool = True
+    rate_limit_requests: int = 300
+    rate_limit_window_seconds: int = 60
+    rate_limit_host_multiplier: int = 10
     max_source_file_bytes: int = 1_000_000
     otel_enabled: bool = False
     otel_service_name: str = "ai-devsecops-service"
@@ -150,6 +154,10 @@ class ServiceSettings:
             worker_poll_seconds=_env_float("WORKER_POLL_SECONDS", 2.0),
             worker_visibility_timeout_seconds=_env_int("WORKER_VISIBILITY_TIMEOUT_SECONDS", 300),
             worker_max_attempts=_env_int("WORKER_MAX_ATTEMPTS", 3),
+            rate_limit_enabled=_env_bool("RATE_LIMIT_ENABLED", True),
+            rate_limit_requests=_env_int("RATE_LIMIT_REQUESTS", 300),
+            rate_limit_window_seconds=_env_int("RATE_LIMIT_WINDOW_SECONDS", 60),
+            rate_limit_host_multiplier=_env_int("RATE_LIMIT_HOST_MULTIPLIER", 10),
             max_source_file_bytes=_env_int("MAX_SOURCE_FILE_BYTES", 1_000_000),
             otel_enabled=_env_bool("OTEL_ENABLED", False),
             otel_service_name=_env("OTEL_SERVICE_NAME", "ai-devsecops-service")
@@ -209,6 +217,12 @@ class ServiceSettings:
             raise ConfigurationError("WORKER_VISIBILITY_TIMEOUT_SECONDS must be positive")
         if self.worker_max_attempts <= 0:
             raise ConfigurationError("WORKER_MAX_ATTEMPTS must be positive")
+        if self.rate_limit_requests <= 0:
+            raise ConfigurationError("RATE_LIMIT_REQUESTS must be positive")
+        if self.rate_limit_window_seconds <= 0:
+            raise ConfigurationError("RATE_LIMIT_WINDOW_SECONDS must be positive")
+        if self.rate_limit_host_multiplier <= 0:
+            raise ConfigurationError("RATE_LIMIT_HOST_MULTIPLIER must be positive")
         if self.artifact_backend not in {"filesystem", "s3"}:
             raise ConfigurationError("ARTIFACT_BACKEND must be 'filesystem' or 's3'")
         if self.artifact_backend == "s3" and not self.s3_bucket:

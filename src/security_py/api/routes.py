@@ -35,8 +35,9 @@ from ..service.models import (
     Tenant,
     utcnow,
 )
-from ..service.queue import enqueue_scan
+from ..service.queue import CancellationError, cancel_scan_job, enqueue_scan
 from ..service.rbac import Permission, Role
+from ..service.revocation import RevocationError, revoke_principal
 from ..service.workspace import InvalidCloneUrlError, validate_clone_url
 from . import csrf
 from .deps import (
@@ -67,6 +68,7 @@ from .schemas import (
     ModelUsage,
     OverrideCreate,
     OverrideResponse,
+    Page,
     RepositoryCreate,
     RepositoryResponse,
     RepositoryRisk,
@@ -77,7 +79,11 @@ from .schemas import (
 )
 
 router = APIRouter(prefix="/api/v1")
+page_router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+
+DEFAULT_PAGE_LIMIT = 50
+MAX_PAGE_LIMIT = 200
 
 ScanRead = Annotated[TenantAccess, Depends(require_permission(Permission.SCAN_READ))]
 ScanCreateAccess = Annotated[TenantAccess, Depends(require_permission(Permission.SCAN_CREATE))]
@@ -105,9 +111,10 @@ async def create_session(
     payload: SessionRequest,
     response: Response,
     settings: SettingsDep,
+    session: SessionDep,
 ) -> MeResponse:
     """Exchange a bearer token for the read-only dashboard cookie."""
-    principal = await principal_from_token(payload.token, settings)
+    principal = await principal_from_token(payload.token, settings, session)
     expires_at = principal.claims.get("exp")
     max_age = 3600
     if isinstance(expires_at, (int, float)):
@@ -123,6 +130,44 @@ async def create_session(
         path="/",
     )
     return MeResponse(subject=principal.subject, email=principal.email)
+
+
+@router.post("/auth/revoke", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_token(
+    response: Response,
+    principal: PrincipalDep,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> Response:
+    """Revoke the current bearer token before its natural expiry."""
+    try:
+        await revoke_principal(session, principal)
+    except RevocationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    response.delete_cookie(settings.session_cookie_name, path="/")
+    response.status_code = status.HTTP_204_NO_CONTENT
+    return response
+
+
+@router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(
+    response: Response,
+    principal: DashboardPrincipalDep,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> Response:
+    """Revoke the current token when possible and clear the dashboard cookie."""
+    try:
+        await revoke_principal(session, principal)
+    except RevocationError:
+        # Tokens without a jti cannot be revoked, but the cookie is still cleared.
+        pass
+    response.delete_cookie(settings.session_cookie_name, path="/")
+    response.status_code = status.HTTP_204_NO_CONTENT
+    return response
 
 
 @router.get("/me", response_model=MeResponse)
@@ -192,15 +237,32 @@ async def create_repository(
     return repository
 
 
-@router.get("/tenants/{tenant}/repositories", response_model=list[RepositoryResponse])
+@router.get(
+    "/tenants/{tenant}/repositories",
+    response_model=Page[RepositoryResponse],
+)
 async def list_repositories(
     session: SessionDep,
     access: ScanRead,
-) -> list[Repository]:
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    offset: int = Query(default=0, ge=0),
+) -> Page[RepositoryResponse]:
+    condition = Repository.tenant_id == access.tenant.id
+    total = await session.scalar(select(func.count()).select_from(Repository).where(condition))
     rows = await session.scalars(
-        select(Repository).where(Repository.tenant_id == access.tenant.id).order_by(Repository.slug)
+        select(Repository)
+        .where(condition)
+        .order_by(Repository.slug, Repository.id)
+        .limit(limit)
+        .offset(offset)
     )
-    return list(rows)
+    items = [RepositoryResponse.model_validate(repository) for repository in rows]
+    return Page.build(
+        items,
+        total=int(total or 0),
+        limit=limit,
+        offset=offset,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -334,17 +396,29 @@ async def _delete_member(
     await session.commit()
 
 
-@router.get("/tenants/{tenant}/members", response_model=list[MemberResponse])
+@router.get("/tenants/{tenant}/members", response_model=Page[MemberResponse])
 async def list_members(
     session: SessionDep,
     access: MemberManage,
-) -> list[Membership]:
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    offset: int = Query(default=0, ge=0),
+) -> Page[MemberResponse]:
+    condition = Membership.tenant_id == access.tenant.id
+    total = await session.scalar(select(func.count()).select_from(Membership).where(condition))
     rows = await session.scalars(
         select(Membership)
-        .where(Membership.tenant_id == access.tenant.id)
-        .order_by(Membership.subject)
+        .where(condition)
+        .order_by(Membership.subject, Membership.id)
+        .limit(limit)
+        .offset(offset)
     )
-    return list(rows)
+    items = [MemberResponse.model_validate(membership) for membership in rows]
+    return Page.build(
+        items,
+        total=int(total or 0),
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.post(
@@ -516,26 +590,31 @@ async def create_scan(
     return await _job_response(session, result.job, repo.slug)
 
 
-@router.get("/tenants/{tenant}/scans", response_model=list[ScanJobResponse])
+@router.get("/tenants/{tenant}/scans", response_model=Page[ScanJobResponse])
 async def list_scans(
     session: SessionDep,
     access: ScanRead,
     repository: str | None = Query(default=None, max_length=120),
-    limit: int = Query(default=50, ge=1, le=200),
-) -> list[ScanJobResponse]:
-    statement = (
-        select(ScanJob)
-        .where(ScanJob.tenant_id == access.tenant.id)
-        .order_by(ScanJob.created_at.desc(), ScanJob.id)
-        .limit(limit)
-    )
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    offset: int = Query(default=0, ge=0),
+) -> Page[ScanJobResponse]:
+    conditions = [ScanJob.tenant_id == access.tenant.id]
     if repository is not None:
         repo = await resolve_repository(session, access, repository)
-        statement = statement.where(ScanJob.repository_id == repo.id)
+        conditions.append(ScanJob.repository_id == repo.id)
 
-    jobs = list(await session.scalars(statement))
+    total = await session.scalar(select(func.count()).select_from(ScanJob).where(*conditions))
+    jobs = list(
+        await session.scalars(
+            select(ScanJob)
+            .where(*conditions)
+            .order_by(ScanJob.created_at.desc(), ScanJob.id)
+            .limit(limit)
+            .offset(offset)
+        )
+    )
     slug_by_repository = await _repository_slugs(session, access)
-    return [
+    items = [
         await _job_response(
             session,
             job,
@@ -543,6 +622,7 @@ async def list_scans(
         )
         for job in jobs
     ]
+    return Page.build(items, total=int(total or 0), limit=limit, offset=offset)
 
 
 @router.get("/tenants/{tenant}/scans/{job_id}", response_model=ScanJobResponse)
@@ -564,6 +644,55 @@ async def get_scan(
         session,
         job,
         slug_by_repository.get(job.repository_id, "<unknown>"),
+    )
+
+
+@router.post(
+    "/tenants/{tenant}/scans/{job_id}/cancel",
+    response_model=ScanJobResponse,
+)
+async def cancel_scan(
+    job_id: uuid.UUID,
+    session: SessionDep,
+    access: ScanCreateAccess,
+    metrics: MetricsDep,
+) -> ScanJobResponse:
+    """Cancel a queued scan or request cancellation of a running scan."""
+    job = await session.scalar(
+        select(ScanJob)
+        .where(
+            ScanJob.id == job_id,
+            ScanJob.tenant_id == access.tenant.id,
+        )
+        .with_for_update()
+    )
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan not found")
+    try:
+        result = await cancel_scan_job(
+            session,
+            job,
+            requested_by=access.subject,
+        )
+    except CancellationError as exc:
+        metrics.scan_cancellations.labels(
+            tenant=access.tenant.slug,
+            result="rejected",
+        ).inc()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    metrics.scan_cancellations.labels(
+        tenant=access.tenant.slug,
+        result="immediate" if result.immediate else "requested",
+    ).inc()
+    slugs = await _repository_slugs(session, access)
+    return await _job_response(
+        session,
+        result.job,
+        slugs.get(result.job.repository_id, "<unknown>"),
     )
 
 
@@ -615,7 +744,7 @@ def _finding_rows_statement(tenant_id: uuid.UUID) -> Any:
     )
 
 
-@router.get("/tenants/{tenant}/findings", response_model=list[FindingResponse])
+@router.get("/tenants/{tenant}/findings", response_model=Page[FindingResponse])
 async def list_findings(
     session: SessionDep,
     access: FindingRead,
@@ -623,23 +752,33 @@ async def list_findings(
     severity: str | None = Query(default=None, max_length=20),
     finding_status: str | None = Query(default=None, alias="status", max_length=20),
     remediation_status: str | None = Query(default=None, max_length=20),
-    limit: int = Query(default=100, ge=1, le=500),
-) -> list[FindingResponse]:
-    statement = _finding_rows_statement(access.tenant.id)
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    offset: int = Query(default=0, ge=0),
+) -> Page[FindingResponse]:
+    filters: list[Any] = []
     if repository is not None:
         repo = await resolve_repository(session, access, repository)
-        statement = statement.where(Finding.repository_id == repo.id)
+        filters.append(Finding.repository_id == repo.id)
     if severity is not None:
-        statement = statement.where(Finding.severity == severity.upper())
+        filters.append(Finding.severity == severity.upper())
     if finding_status is not None:
-        statement = statement.where(Finding.status == finding_status)
+        filters.append(Finding.status == finding_status)
     if remediation_status is not None:
-        statement = statement.where(Finding.remediation_status == remediation_status)
+        filters.append(Finding.remediation_status == remediation_status)
 
-    rows = await session.execute(
-        statement.order_by(Finding.created_at.desc(), Finding.id).limit(limit)
+    total = await session.scalar(
+        select(func.count())
+        .select_from(Finding)
+        .where(Finding.tenant_id == access.tenant.id, *filters)
     )
-    return [
+    rows = await session.execute(
+        _finding_rows_statement(access.tenant.id)
+        .where(*filters)
+        .order_by(Finding.created_at.desc(), Finding.id)
+        .limit(limit)
+        .offset(offset)
+    )
+    items = [
         _finding_response(
             finding,
             repository=slug,
@@ -648,6 +787,7 @@ async def list_findings(
         )
         for finding, commit_sha, receipt_id, slug in rows
     ]
+    return Page.build(items, total=int(total or 0), limit=limit, offset=offset)
 
 
 @router.patch(
@@ -707,18 +847,25 @@ def _override_response(
     )
 
 
-@router.get("/tenants/{tenant}/overrides", response_model=list[OverrideResponse])
+@router.get("/tenants/{tenant}/overrides", response_model=Page[OverrideResponse])
 async def list_overrides(
     session: SessionDep,
     access: OverrideRead,
-) -> list[OverrideResponse]:
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    offset: int = Query(default=0, ge=0),
+) -> Page[OverrideResponse]:
+    condition = Override.tenant_id == access.tenant.id
+    total = await session.scalar(select(func.count()).select_from(Override).where(condition))
     rows = await session.scalars(
         select(Override)
-        .where(Override.tenant_id == access.tenant.id)
+        .where(condition)
         .order_by(Override.expires_at, Override.id)
+        .limit(limit)
+        .offset(offset)
     )
     slugs = await _repository_slugs(session, access)
-    return [_override_response(override, slugs) for override in rows]
+    items = [_override_response(override, slugs) for override in rows]
+    return Page.build(items, total=int(total or 0), limit=limit, offset=offset)
 
 
 @router.post(
@@ -875,23 +1022,26 @@ async def _scan_for_tenant(
 
 @router.get(
     "/tenants/{tenant}/scans/{job_id}/artifacts",
-    response_model=list[ArtifactResponse],
+    response_model=Page[ArtifactResponse],
 )
 async def list_artifacts(
     job_id: uuid.UUID,
     session: SessionDep,
     access: ReceiptRead,
-) -> list[ArtifactResponse]:
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    offset: int = Query(default=0, ge=0),
+) -> Page[ArtifactResponse]:
     job, repository_slug = await _scan_for_tenant(session, access, job_id)
+    condition = (Artifact.tenant_id == access.tenant.id, Artifact.scan_job_id == job.id)
+    total = await session.scalar(select(func.count()).select_from(Artifact).where(*condition))
     rows = await session.scalars(
         select(Artifact)
-        .where(
-            Artifact.tenant_id == access.tenant.id,
-            Artifact.scan_job_id == job.id,
-        )
-        .order_by(Artifact.kind)
+        .where(*condition)
+        .order_by(Artifact.kind, Artifact.id)
+        .limit(limit)
+        .offset(offset)
     )
-    return [
+    items = [
         _artifact_response(
             artifact,
             tenant_slug=access.tenant.slug,
@@ -899,6 +1049,7 @@ async def list_artifacts(
         )
         for artifact in rows
     ]
+    return Page.build(items, total=int(total or 0), limit=limit, offset=offset)
 
 
 @router.get("/tenants/{tenant}/artifacts/{artifact_id}", response_class=Response)

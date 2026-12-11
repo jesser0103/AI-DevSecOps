@@ -22,6 +22,19 @@ STATUS_QUEUED = "queued"
 STATUS_RUNNING = "running"
 STATUS_SUCCEEDED = "succeeded"
 STATUS_FAILED = "failed"
+STATUS_CANCELLED = "cancelled"
+
+
+class CancellationError(RuntimeError):
+    """Raised when a job can no longer be cancelled."""
+
+
+@dataclass(frozen=True)
+class CancellationResult:
+    """Whether cancellation completed now or waits for a worker checkpoint."""
+
+    immediate: bool
+    job: ScanJob
 
 
 @dataclass(frozen=True)
@@ -128,8 +141,13 @@ async def recover_stale_jobs(
         update(ScanJob)
         .where(ScanJob.status == STATUS_RUNNING, ScanJob.locked_at < cutoff)
         .values(
-            status=case((exhausted, STATUS_FAILED), else_=STATUS_QUEUED),
+            status=case(
+                (ScanJob.cancel_requested.is_(True), STATUS_CANCELLED),
+                (exhausted, STATUS_FAILED),
+                else_=STATUS_QUEUED,
+            ),
             error=case(
+                (ScanJob.cancel_requested.is_(True), "cancelled while running"),
                 (exhausted, "worker lock expired after max attempts"),
                 else_=None,
             ),
@@ -159,10 +177,41 @@ async def retry_or_fail(
     job.locked_at = None
     job.locked_by = None
     job.updated_at = timestamp
-    if job.attempts < job.max_attempts:
+    if job.cancel_requested:
+        job.status = STATUS_CANCELLED
+        job.error = "cancelled"
+    elif job.attempts < job.max_attempts:
         job.status = STATUS_QUEUED
         backoff = min(2 ** max(job.attempts, 1), 60)
         job.available_at = timestamp + timedelta(seconds=backoff)
     else:
         job.status = STATUS_FAILED
     await session.commit()
+
+
+async def cancel_scan_job(
+    session: AsyncSession,
+    job: ScanJob,
+    *,
+    requested_by: str,
+    now: datetime | None = None,
+) -> CancellationResult:
+    """Cancel a queued job or ask a worker to stop at its next checkpoint."""
+    if job.status == STATUS_QUEUED:
+        timestamp = now or datetime.now(UTC)
+        job.status = STATUS_CANCELLED
+        job.error = f"cancelled by {requested_by}"[:500]
+        job.cancel_requested = True
+        job.locked_at = None
+        job.locked_by = None
+        job.updated_at = timestamp
+        await session.commit()
+        return CancellationResult(immediate=True, job=job)
+
+    if job.status == STATUS_RUNNING:
+        job.cancel_requested = True
+        job.updated_at = now or datetime.now(UTC)
+        await session.commit()
+        return CancellationResult(immediate=False, job=job)
+
+    raise CancellationError("Only queued or running scans can be cancelled")

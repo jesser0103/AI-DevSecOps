@@ -18,6 +18,7 @@ from ..service.config import ServiceSettings
 from ..service.metrics import ServiceMetrics
 from ..service.models import Membership, Repository, Tenant
 from ..service.rbac import Permission, Role, has_permission, parse_role
+from ..service.revocation import is_token_revoked, token_jti
 
 bearer_scheme = HTTPBearer(auto_error=False)
 BearerCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)]
@@ -65,20 +66,32 @@ def get_metrics(request: Request) -> ServiceMetrics:
 MetricsDep = Annotated[ServiceMetrics, Depends(get_metrics)]
 
 
-async def principal_from_token(token: str, settings: ServiceSettings) -> Principal:
+async def principal_from_token(
+    token: str,
+    settings: ServiceSettings,
+    session: AsyncSession | None = None,
+) -> Principal:
     try:
-        return await authenticate_token(token, settings)
+        principal = await authenticate_token(token, settings)
     except AuthenticationError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+    if session is not None and await is_token_revoked(session, token_jti(principal)):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has been revoked",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return principal
 
 
 async def get_principal(
     credentials: BearerCredentials,
     settings: SettingsDep,
+    session: SessionDep,
 ) -> Principal:
     if credentials is None or not credentials.credentials:
         raise HTTPException(
@@ -86,20 +99,21 @@ async def get_principal(
             detail="Missing bearer token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return await principal_from_token(credentials.credentials, settings)
+    return await principal_from_token(credentials.credentials, settings, session)
 
 
 async def get_dashboard_principal(
     request: Request,
     credentials: BearerCredentials,
     settings: SettingsDep,
+    session: SessionDep,
 ) -> Principal:
     """Accept a bearer token or the read-only dashboard session cookie."""
     if credentials is not None and credentials.credentials:
-        return await principal_from_token(credentials.credentials, settings)
+        return await principal_from_token(credentials.credentials, settings, session)
     cookie = request.cookies.get(settings.session_cookie_name)
     if cookie:
-        return await principal_from_token(cookie, settings)
+        return await principal_from_token(cookie, settings, session)
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Authentication required",

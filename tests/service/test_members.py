@@ -19,7 +19,7 @@ async def test_member_management_api(service: ServiceContext) -> None:
 
     listed = await service.client.get(url, headers=admin)
     assert listed.status_code == 200, listed.text
-    subjects = {member["subject"] for member in listed.json()}
+    subjects = {member["subject"] for member in listed.json()["items"]}
     assert subjects == {"dev-user", "reviewer-user", "security-user", "admin-user"}
 
     forbidden = await service.client.get(url, headers=service.headers("security-user"))
@@ -77,7 +77,7 @@ async def test_member_management_api(service: ServiceContext) -> None:
         headers=service.headers("other-admin"),
     )
     assert other_members.status_code == 200
-    foreign_id = other_members.json()[0]["id"]
+    foreign_id = other_members.json()["items"][0]["id"]
     cross_tenant = await service.client.patch(
         f"{url}/{foreign_id}",
         json={"role": "developer"},
@@ -90,7 +90,7 @@ async def test_last_administrator_is_protected(service: ServiceContext) -> None:
     url = f"/api/v1/tenants/{service.tenant}/members"
     admin = service.headers("admin-user")
 
-    members = (await service.client.get(url, headers=admin)).json()
+    members = (await service.client.get(url, headers=admin)).json()["items"]
     only_admin = next(member for member in members if member["role"] == "administrator")
 
     demote = await service.client.patch(
@@ -158,7 +158,7 @@ async def test_dashboard_member_forms(service: ServiceContext) -> None:
             f"/api/v1/tenants/{service.tenant}/members",
             headers=service.headers("admin-user"),
         )
-    ).json()
+    ).json()["items"]
     created = next(member for member in members if member["subject"] == "form-user")
     assert created["role"] == "reviewer"
 
@@ -179,7 +179,7 @@ async def test_dashboard_member_forms(service: ServiceContext) -> None:
             f"/api/v1/tenants/{service.tenant}/members",
             headers=service.headers("admin-user"),
         )
-    ).json()
+    ).json()["items"]
     assert all(member["subject"] != "form-user" for member in members)
 
 

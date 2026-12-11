@@ -13,7 +13,7 @@ async def _first_finding(service: ServiceContext) -> dict:
         headers=service.headers("dev-user"),
     )
     assert response.status_code == 200
-    findings = response.json()
+    findings = response.json()["items"]
     assert findings
     return findings[0]
 
@@ -89,7 +89,7 @@ async def test_override_lifecycle_changes_the_decision(
         headers=service.headers("dev-user"),
     )
     assert findings.status_code == 200
-    suppressed = findings.json()
+    suppressed = findings.json()["items"]
     assert len(suppressed) == 1
     assert suppressed[0]["status"] == "suppressed"
 
@@ -154,7 +154,7 @@ async def test_override_list_and_tenant_scoping(service: ServiceContext, vulnera
         headers=service.headers("reviewer-user"),
     )
     assert own.status_code == 200
-    assert len(own.json()) == 1
+    assert len(own.json()["items"]) == 1
 
     other = await service.client.get(
         f"/api/v1/tenants/{service.other_tenant}/overrides",

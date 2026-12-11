@@ -14,6 +14,33 @@ from ..service.rbac import Role
 _SUPPORTED_REMEDIATION = Literal["open", "in_progress", "fixed", "accepted"]
 
 
+class Page[T](BaseModel):
+    """Offset-paginated collection envelope."""
+
+    items: list[T]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+
+    @classmethod
+    def build(
+        cls,
+        items: list[T],
+        *,
+        total: int,
+        limit: int,
+        offset: int,
+    ) -> Page[T]:
+        return cls(
+            items=items,
+            total=total,
+            limit=limit,
+            offset=offset,
+            has_more=offset + len(items) < total,
+        )
+
+
 class MemberCreate(BaseModel):
     subject: str = Field(min_length=1, max_length=200)
     role: Role

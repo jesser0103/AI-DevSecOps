@@ -113,8 +113,34 @@ export SECURITY_SERVICE_S3_REGION=us-east-1
 
 Downloads re-check the stored digest before returning bytes, so locally tampered
 files are rejected. The filesystem backend resolves every key under
-`ARTIFACT_ROOT` and refuses path traversal. Artifact retention and deletion are
-part of the operational-hardening work, not the scan path.
+`ARTIFACT_ROOT` and refuses path traversal. The scan path never deletes blobs;
+retention is an explicit operator action.
+
+## Artifact retention
+
+Artifacts are deliberately not expired automatically: deleting a blob removes the
+stored SARIF or SBOM that evidence points at, so choose a window that matches
+your evidence-retention policy. Prune explicitly with the admin CLI, optionally
+limited to one tenant and previewed first:
+
+```bash
+# Show how many artifacts and bytes would be removed
+uv run security-admin prune-artifacts --retention-days 30 --dry-run
+
+# Delete artifacts created more than 30 days ago
+uv run security-admin prune-artifacts --retention-days 30
+
+# Limit one tenant and tune the deletion batch
+uv run security-admin prune-artifacts \
+  --retention-days 30 --tenant acme --batch-size 200
+```
+
+The cutoff is based on `Artifact.created_at`. Each batch deletes the stored blob
+first and then its database row, committing between batches so a long run does
+not hold one large transaction. If a blob deletion fails, the row is retained
+and retried on the next run. In S3-compatible stores, enable bucket versioning
+and lifecycle rules only after deciding how long deleted objects must remain
+recoverable.
 
 ## Repository sources and worker isolation
 
@@ -219,6 +245,10 @@ All variables use the `SECURITY_SERVICE_` prefix.
 | `WORKER_POLL_SECONDS` | `2.0` | Idle poll interval |
 | `WORKER_VISIBILITY_TIMEOUT_SECONDS` | `300` | A `running` lock older than this is recovered |
 | `WORKER_MAX_ATTEMPTS` | `3` | Attempts before a job is marked `failed` |
+| `RATE_LIMIT_ENABLED` | `true` | Enables the in-process API rate limiter |
+| `RATE_LIMIT_REQUESTS` | `300` | Requests per credential (or host when unauthenticated) per window |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding window length in seconds |
+| `RATE_LIMIT_HOST_MULTIPLIER` | `10` | Host-wide cap as a multiple of `RATE_LIMIT_REQUESTS` |
 | `MAX_SOURCE_FILE_BYTES` | `1000000` | Files larger than this are skipped by the scanner wrapper |
 | `OTEL_ENABLED` | `false` | Installs the OpenTelemetry tracer provider |
 | `OTEL_SERVICE_NAME` | `ai-devsecops-service` | `service.name` resource attribute |
@@ -262,6 +292,10 @@ Tokens must be JWTs with `exp` and `sub`. Send them as
 - **HS256**: configure `JWT_SECRET`.
 - **OIDC / RS256**: configure `JWKS_URL`; the signing key is selected by `kid`.
   Set `JWT_ISSUER` and `JWT_AUDIENCE` when the issuer is shared.
+
+Tokens are accepted only while their `exp` is in the future. When the issuer
+includes a `jti`, the service also rejects tokens whose identifier was revoked
+before expiry. Tokens without `jti` cannot be revoked individually.
 
 Authorization is tenant-scoped. The tenant is part of the URL, and the caller
 must have a `Membership` row in that tenant. Non-members receive `404` so tenant
@@ -308,12 +342,48 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/auth/session \
   -d '{"token":"<jwt>"}'
 ```
 
+### Token revocation and logout
+
+`POST /api/v1/auth/revoke` revokes the bearer token used for the request and
+clears the dashboard cookie. It returns `204` on success, or `400` when the
+token has no `jti` claim. `POST /api/v1/auth/logout` is the dashboard
+counterpart: it accepts the session cookie, revokes the token when possible,
+and always clears the cookie.
+
+Revoked identifiers are stored in PostgreSQL until the token's natural expiry,
+and every authenticated request checks them. Expired revocation rows are
+deleted opportunistically on each revoke, so the table does not grow without
+bound. Revocation is per token; it does not disable the subject's other
+sessions or credentials.
+
+## Rate limiting
+
+The API applies an in-process sliding-window limiter to every route except
+`/healthz`, `/readyz`, and `/metrics`. Two buckets are checked:
+
+- a **host bucket** capped at
+  `RATE_LIMIT_REQUESTS × RATE_LIMIT_HOST_MULTIPLIER` requests per
+  `RATE_LIMIT_WINDOW_SECONDS`;
+- an **identity bucket** capped at `RATE_LIMIT_REQUESTS`, keyed by the bearer
+  token or dashboard cookie hash plus the client host.
+
+Credentials are hashed before they become limiter keys, so tokens are never
+retained in memory or logs. Rejections return `429` with a `Retry-After`
+header and increment `security_http_rate_limited_total`.
+
+Counters are local to each API process. Deployments with multiple replicas
+should also apply a shared limit at the ingress or service mesh. The limiter
+bounds its key table and drops stale keys, so token churn cannot grow memory
+without limit.
+
 ## API surface
 
 | Method | Path | Permission |
 |--------|------|------------|
 | `GET` | `/healthz`, `/readyz` | none |
 | `POST` | `/api/v1/auth/session` | valid token |
+| `POST` | `/api/v1/auth/revoke` | valid token |
+| `POST` | `/api/v1/auth/logout` | dashboard cookie or valid token |
 | `GET` | `/api/v1/me` | valid token |
 | `GET` | `/api/v1/tenants/{tenant}/repositories` | `scan:read` |
 | `POST` | `/api/v1/tenants/{tenant}/repositories` | `repository:manage` |
@@ -322,6 +392,7 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/auth/session \
 | `POST` | `/api/v1/tenants/{tenant}/repositories/{repo}/scans` | `scan:create` |
 | `GET` | `/api/v1/tenants/{tenant}/scans` | `scan:read` |
 | `GET` | `/api/v1/tenants/{tenant}/scans/{job_id}` | `scan:read` |
+| `POST` | `/api/v1/tenants/{tenant}/scans/{job_id}/cancel` | `scan:create` |
 | `GET` | `/api/v1/tenants/{tenant}/findings` | `finding:read` |
 | `PATCH` | `/api/v1/tenants/{tenant}/findings/{finding_id}` | `finding:update` |
 | `GET` / `POST` | `/api/v1/tenants/{tenant}/overrides` | `override:read` / `override:manage` |
@@ -338,6 +409,27 @@ OpenAPI is served at `/docs` and `/openapi.json`. Repository creation accepts
 exactly one of `source_path` or `clone_url`. Scan submission accepts an optional
 `model` object as described in [Model metadata and drift](#model-metadata-and-drift).
 
+### Pagination
+
+Every collection endpoint — repositories, members, scans, findings,
+overrides, and a scan's artifacts — accepts `limit` (1–200, default `50`) and
+`offset` (default `0`) and returns the same envelope:
+
+```json
+{
+  "items": [],
+  "total": 0,
+  "limit": 50,
+  "offset": 0,
+  "has_more": false
+}
+```
+
+`total` is the filtered row count before paging, and
+`has_more` is `offset + len(items) < total`. Out-of-range `limit` or negative
+`offset` values return `422`. Filters such as repository, severity, status, and
+kind are applied before the count, so `total` always matches the filtered set.
+
 ### Idempotent scan submission
 
 `POST …/scans` accepts an optional `Idempotency-Key` header. If omitted, the key
@@ -350,8 +442,8 @@ the same explicit key.
 
 ## Queue and worker semantics
 
-- Jobs are rows in `scan_jobs` with status `queued`, `running`, `succeeded`, or
-  `failed`.
+- Jobs are rows in `scan_jobs` with status `queued`, `running`, `succeeded`,
+  `failed`, or `cancelled`.
 - Claims use `SELECT … FOR UPDATE SKIP LOCKED` on PostgreSQL, so concurrent
   workers never take the same row. SQLite serializes writers and omits the lock
   clause.
@@ -360,6 +452,16 @@ the same explicit key.
   (`min(2**attempts, 60)` seconds) until `max_attempts`, then marked `failed`.
 - Every worker iteration first recovers `running` jobs whose lock is older than
   the visibility timeout. Exhausted jobs become `failed` with an error message.
+  `cancelled` jobs are never requeued or recovered.
+- `POST …/scans/{job_id}/cancel` cancels a `queued` job immediately. For a
+  `running` job it records `cancel_requested`, and the worker stops at its next
+  checkpoint. Jobs that are already terminal return `409`.
+- Workers check cancellation before scanning, after the scanner returns, and
+  immediately before committing the result. A cancellation observed at the last
+  checkpoint rolls the transaction back, so no partial findings, evidence, or
+  artifact rows survive. A SARIF blob written by the cancelled attempt is
+  removed unless a retained artifact row from an earlier attempt already
+  references the same key.
 - A job that already has evidence is treated as succeeded, so redelivery after a
   partial failure cannot create a second evidence row. Findings from the current
   attempt are replaced within the same transaction.
@@ -438,7 +540,8 @@ when metrics are enabled. Give every worker on a host a unique port.
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
 | `security_scan_submissions_total` | counter | `tenant`, `result` | API submissions, split into `created` and `duplicate` |
-| `security_scan_attempts_total` | counter | `outcome` | Worker attempts: `succeeded`, `retry`, or `failed` |
+| `security_scan_attempts_total` | counter | `outcome` | Worker attempts: `succeeded`, `retry`, `failed`, or `cancelled` |
+| `security_scan_cancellations_total` | counter | `tenant`, `result` | Cancel requests: `immediate`, `requested`, or `rejected` |
 | `security_scan_completions_total` | counter | `decision` | Completed scans by derived decision |
 | `security_scan_duration_seconds` | histogram | — | Worker processing time per claimed job |
 | `security_scan_findings_total` | counter | `severity` | Findings recorded by completed scans |
@@ -451,6 +554,7 @@ when metrics are enabled. Give every worker on a host a unique port.
 | `security_stale_jobs_recovered_total` | counter | — | Expired worker locks recovered |
 | `security_http_requests_total` | counter | `method`, `route`, `status` | API requests by normalized route |
 | `security_http_request_duration_seconds` | histogram | `method`, `route` | API request duration |
+| `security_http_rate_limited_total` | counter | — | API requests rejected with `429` |
 
 Routes use the FastAPI template (`/api/v1/tenants/{tenant}/...`), not raw URLs,
 so tenant and repository identifiers do not explode label cardinality. Labels
@@ -505,7 +609,8 @@ override lifecycle and expiry, dashboard aggregation, model metadata and drift,
 member management and last-administrator protection, dashboard CSRF, evidence
 tampering, artifact storage/download, SBOM upload, digest verification,
 repository cloning, workspace cleanup, Prometheus metrics and queue gauges,
-Docker command hardening, and telemetry redaction.
+Docker command hardening, telemetry redaction, rate limiting, token revocation,
+scan cancellation, offset pagination, and operator-driven artifact retention.
 
 CI runs the same tests in a dedicated `service` job with a PostgreSQL 16 service
 container.
@@ -514,15 +619,21 @@ container.
 
 - Migrations are applied with `security-admin migrate` (or `init-db`); there is
   no automatic rollback in production. Take a database backup before upgrading.
-- The dashboard cookie carries the original JWT. There is no server-side session
-  revocation beyond token expiry.
+- The dashboard cookie carries the original JWT. Tokens with a `jti` can be
+  revoked individually with `/auth/revoke` or `/auth/logout`; tokens without a
+  `jti` remain valid until expiry, and revocation does not disable the subject's
+  other sessions.
+- Rate limit counters are per API process. Multiple replicas need a shared edge
+  limit in addition to the built-in limiter.
 - The `process` sandbox is not a security boundary. Use `SANDBOX_BACKEND=docker`
   with a pinned scanner image for untrusted repositories. Submodules are not
   fetched.
 - The scanner image and its SBOM/provenance are built in Phase 5; the worker
   never pulls an image implicitly.
-- Artifact retention, deletion, and lifecycle policies are not automated yet.
-  Back up `ARTIFACT_ROOT` or the S3 bucket together with PostgreSQL.
+- Artifact retention is manual and operator-driven. There is no scheduled
+  lifecycle policy, and pruning permanently deletes both the blob and its
+  artifact row. Back up `ARTIFACT_ROOT` or the S3 bucket together with
+  PostgreSQL before pruning.
 - `/metrics` is unauthenticated unless `METRICS_TOKEN` is set. The worker metrics
   server has no authentication or TLS; keep it on a private interface and put
   TLS and access control in front of Grafana and Prometheus.

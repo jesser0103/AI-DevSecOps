@@ -13,6 +13,7 @@ from importlib.metadata import version as package_version
 from typing import cast
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -22,10 +23,12 @@ from ..service.bootstrap import run_migrations
 from ..service.config import ServiceSettings
 from ..service.db import create_engine, create_session_factory
 from ..service.metrics import ServiceMetrics, refresh_queue_metrics
+from ..service.ratelimit import SlidingWindowRateLimiter, rate_limit_key
 from ..service.telemetry import configure_telemetry
 from .routes import page_router, router
 
 logger = logging.getLogger(__name__)
+_RATE_LIMIT_EXEMPT = frozenset({"/metrics", "/healthz", "/readyz"})
 
 
 def _package_version() -> str:
@@ -80,6 +83,55 @@ def create_app(settings: ServiceSettings | None = None) -> FastAPI:
     )
     service_metrics = ServiceMetrics()
     application.state.metrics = service_metrics
+    limiter = (
+        SlidingWindowRateLimiter(
+            limit=resolved.rate_limit_requests,
+            window_seconds=resolved.rate_limit_window_seconds,
+        )
+        if resolved.rate_limit_enabled
+        else None
+    )
+    host_limiter = (
+        SlidingWindowRateLimiter(
+            limit=resolved.rate_limit_requests * resolved.rate_limit_host_multiplier,
+            window_seconds=resolved.rate_limit_window_seconds,
+        )
+        if resolved.rate_limit_enabled
+        else None
+    )
+    application.state.rate_limiter = limiter
+    application.state.host_rate_limiter = host_limiter
+
+    @application.middleware("http")
+    async def http_rate_limit(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if limiter is None or host_limiter is None or request.url.path in _RATE_LIMIT_EXEMPT:
+            return await call_next(request)
+        client_host = request.client.host if request.client else None
+        host_key = rate_limit_key(
+            client_host=client_host,
+            authorization=None,
+            session_cookie=None,
+        )
+        decision = host_limiter.check(host_key)
+        if decision.allowed:
+            identity_key = rate_limit_key(
+                client_host=client_host,
+                authorization=request.headers.get("authorization"),
+                session_cookie=request.cookies.get(resolved.session_cookie_name),
+            )
+            if identity_key != host_key:
+                decision = limiter.check(identity_key)
+        if not decision.allowed:
+            service_metrics.http_rate_limited.inc()
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"detail": "Rate limit exceeded"},
+                headers={"Retry-After": str(decision.retry_after)},
+            )
+        return await call_next(request)
 
     @application.middleware("http")
     async def http_metrics(

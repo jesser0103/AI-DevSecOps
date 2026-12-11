@@ -52,6 +52,7 @@ class ServiceContext:
         return jwt.encode(
             {
                 "sub": subject,
+                "jti": uuid.uuid4().hex,
                 "iat": now,
                 "exp": now + timedelta(hours=1),
                 "iss": "test-issuer",
@@ -143,6 +144,7 @@ async def service(tmp_path: Path) -> AsyncIterator[ServiceContext]:
         worker_poll_seconds=0.01,
         worker_visibility_timeout_seconds=60,
         worker_max_attempts=3,
+        rate_limit_enabled=False,
         artifact_backend="filesystem",
         artifact_root=tmp_path / "artifacts",
         max_artifact_bytes=1_000_000,

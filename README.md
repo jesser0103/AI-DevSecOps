@@ -140,11 +140,15 @@ and point `SANDBOX_IMAGE` at a pinned scanner image. Scans accept pipeline-
 reported model metadata, or enable `LLM_ENABLED=true` to run Layer 4 against
 Ollama and record real model digests for drift. Administrators can manage tenant
 members through `/api/v1/tenants/{tenant}/members` or the dashboard member
-forms; the service refuses to remove or demote the last administrator. Enable
+forms; the service refuses to remove or demote the last administrator. Scans can
+be cancelled, tokens with a `jti` can be revoked, all collection endpoints are
+offset-paginated, and the API applies an in-process rate limit by host and
+credential. Artifacts are pruned explicitly with
+`security-admin prune-artifacts`, never automatically. Enable
 `METRICS_ENABLED=true` and run `docker/observability/compose.yaml` for
 Prometheus, Grafana, and OTLP trace collection. See
 [`docs/phase4-service.md`](docs/phase4-service.md) for RBAC, queue recovery,
-evidence verification, telemetry redaction, and deployment details.
+evidence verification, retention, telemetry redaction, and deployment details.
 
 ### Example Output
 

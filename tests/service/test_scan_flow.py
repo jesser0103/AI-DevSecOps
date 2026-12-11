@@ -42,7 +42,7 @@ async def test_scan_end_to_end(service: ServiceContext, vulnerable_source) -> No
         headers=headers,
     )
     assert findings_response.status_code == 200
-    findings = findings_response.json()
+    findings = findings_response.json()["items"]
     assert len(findings) == 1
     finding = findings[0]
     assert finding["rule_id"] == "AIDSO-LLM02-001"

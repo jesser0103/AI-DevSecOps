@@ -31,6 +31,7 @@ from ..service.llm import resolve_scan_model
 from ..service.metrics import ServiceMetrics
 from ..service.models import Artifact, Evidence, Finding, Override, Repository, ScanJob
 from ..service.queue import (
+    STATUS_CANCELLED,
     STATUS_SUCCEEDED,
     claim_job,
     recover_stale_jobs,
@@ -54,6 +55,21 @@ def _scanner_version() -> str:
 def default_worker_id() -> str:
     """Return a stable-enough identifier for lock ownership."""
     return f"{socket.gethostname()}-{os.getpid()}"
+
+
+def _finalize_cancellation(job: ScanJob, *, now: datetime | None = None) -> None:
+    """Mark a claimed job cancelled without producing evidence."""
+    job.status = STATUS_CANCELLED
+    job.error = "cancelled"
+    job.locked_at = None
+    job.locked_by = None
+    job.updated_at = now or datetime.now(UTC)
+
+
+async def _cancellation_requested(session: AsyncSession, job: ScanJob) -> bool:
+    """Re-read the cancellation flag so API requests are observed mid-run."""
+    await session.refresh(job, attribute_names=["status", "cancel_requested"])
+    return job.status == STATUS_CANCELLED or job.cancel_requested
 
 
 class ScanWorker:
@@ -124,13 +140,15 @@ class ScanWorker:
                         )
                     )
                     try:
-                        await self._process(session, job_id)
+                        cancelled = await self._process(session, job_id)
                     except Exception as exc:
                         span.set_attribute("error.type", type(exc).__name__[:128])
                         span.set_status(Status(StatusCode.ERROR, "scan failed"))
                         raise
                     span.set_status(Status(StatusCode.OK))
-                self._metrics.scan_attempts.labels(outcome="succeeded").inc()
+                self._metrics.scan_attempts.labels(
+                    outcome="cancelled" if cancelled else "succeeded"
+                ).inc()
             except Exception as exc:
                 await session.rollback()
                 logger.exception("Scan job %s failed", job_id)
@@ -166,10 +184,11 @@ class ScanWorker:
                     pass
         logger.info("Worker %s stopped", self._worker_id)
 
-    async def _process(self, session: AsyncSession, job_id: uuid.UUID) -> None:
+    async def _process(self, session: AsyncSession, job_id: uuid.UUID) -> bool:
+        """Process one claimed job and report whether it was cancelled."""
         job = await session.get(ScanJob, job_id)
         if job is None:
-            return
+            return False
 
         existing = await session.scalar(select(Evidence).where(Evidence.scan_job_id == job.id))
         if existing is not None:
@@ -182,7 +201,12 @@ class ScanWorker:
             job.updated_at = datetime.now(UTC)
             await session.commit()
             self._metrics.scan_completions.labels(decision=decision).inc()
-            return
+            return False
+
+        if await _cancellation_requested(session, job):
+            _finalize_cancellation(job)
+            await session.commit()
+            return True
 
         repository = await session.get(Repository, job.repository_id)
         if repository is None or repository.tenant_id != job.tenant_id:
@@ -205,6 +229,11 @@ class ScanWorker:
         finally:
             await workspace.aclose()
 
+        if await _cancellation_requested(session, job):
+            _finalize_cancellation(job)
+            await session.commit()
+            return True
+
         now = datetime.now(UTC)
         overrides = await self._active_overrides(session, job=job, now=now)
         findings, applied = apply_overrides(outcome.findings, overrides)
@@ -218,6 +247,13 @@ class ScanWorker:
             kind="sarif",
             digest=sarif_digest,
         )
+        artifact = await session.scalar(
+            select(Artifact).where(
+                Artifact.scan_job_id == job.id,
+                Artifact.kind == "sarif",
+            )
+        )
+        previous_storage_key = artifact.storage_key if artifact is not None else None
         await self._artifacts.put(
             storage_key,
             sarif_bytes,
@@ -288,12 +324,6 @@ class ScanWorker:
             )
         )
 
-        artifact = await session.scalar(
-            select(Artifact).where(
-                Artifact.scan_job_id == job.id,
-                Artifact.kind == "sarif",
-            )
-        )
         if artifact is None:
             session.add(
                 Artifact(
@@ -316,6 +346,23 @@ class ScanWorker:
             artifact.storage_backend = self._settings.artifact_backend
             artifact.storage_key = storage_key
 
+        if await _cancellation_requested(session, job):
+            await session.rollback()
+            if previous_storage_key is None or previous_storage_key != storage_key:
+                try:
+                    await self._artifacts.delete(storage_key)
+                except Exception:
+                    logger.warning(
+                        "Unable to remove cancelled artifact %s",
+                        storage_key,
+                        exc_info=True,
+                    )
+            refreshed = await session.get(ScanJob, job_id)
+            if refreshed is not None:
+                _finalize_cancellation(refreshed)
+                await session.commit()
+            return True
+
         job.status = STATUS_SUCCEEDED
         job.error = None
         job.locked_at = None
@@ -333,6 +380,7 @@ class ScanWorker:
             kind="sarif",
             backend=self._settings.artifact_backend,
         ).inc(len(sarif_bytes))
+        return False
 
     async def _active_overrides(
         self,

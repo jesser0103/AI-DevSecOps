@@ -40,7 +40,7 @@ async def test_worker_stores_sarif_artifact(
         headers=headers,
     )
     assert listing.status_code == 200, listing.text
-    artifacts = listing.json()
+    artifacts = listing.json()["items"]
     assert len(artifacts) == 1
     artifact = artifacts[0]
     assert artifact["kind"] == "sarif"
@@ -116,7 +116,7 @@ async def test_sbom_upload_and_download(
         f"/api/v1/tenants/{service.tenant}/scans/{job['id']}/artifacts",
         headers=service.headers("reviewer-user"),
     )
-    assert [item["kind"] for item in listing.json()] == ["sarif", "sbom"]
+    assert [item["kind"] for item in listing.json()["items"]] == ["sarif", "sbom"]
 
     duplicate = await service.client.post(
         f"/api/v1/tenants/{service.tenant}/scans/{job['id']}/artifacts",
@@ -133,7 +133,7 @@ async def test_artifact_tenant_isolation(service: ServiceContext, vulnerable_sou
             f"/api/v1/tenants/{service.tenant}/scans/{job['id']}/artifacts",
             headers=service.headers("dev-user"),
         )
-    ).json()[0]
+    ).json()["items"][0]
 
     other_headers = service.headers("other-admin")
     listing = await service.client.get(
@@ -184,7 +184,7 @@ async def test_tampered_artifact_is_rejected(service: ServiceContext, vulnerable
             f"/api/v1/tenants/{service.tenant}/scans/{job['id']}/artifacts",
             headers=headers,
         )
-    ).json()[0]
+    ).json()["items"][0]
 
     async with service.session_factory() as session:
         row = await session.scalar(select(Artifact).where(Artifact.id == uuid.UUID(artifact["id"])))

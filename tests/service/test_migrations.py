@@ -41,6 +41,7 @@ def test_migrations_create_schema_and_match_models(tmp_path) -> None:
         "overrides",
         "evidence",
         "artifacts",
+        "revoked_tokens",
     } <= tables
 
     # Fails when the models and migration history drift apart.
