@@ -1,0 +1,22 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: security-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8080"]
+        labels:
+          component: api
+    # When SECURITY_SERVICE_METRICS_TOKEN is set, enable bearer auth:
+    # authorization:
+    #   type: Bearer
+    #   credentials: "<same value as SECURITY_SERVICE_METRICS_TOKEN>"
+
+  - job_name: security-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:9101"]
+        labels:
+          component: worker

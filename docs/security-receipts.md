@@ -224,6 +224,7 @@ Download and inspect the evidence with:
 gh release download v1.0.0 --repo <owner>/<repository> --dir release-assets
 python -m security_py.receipts verify \
   --receipt release-assets/security-receipt.json \
+  --commit-sha "$GITHUB_SHA" \
   --artifact release-assets/*.whl \
   --artifact release-assets/*.tar.gz \
   --custom-sarif release-assets/security-results.sarif \

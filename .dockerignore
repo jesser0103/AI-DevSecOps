@@ -1,0 +1,12 @@
+.git
+.venv
+**/__pycache__
+**/*.pyc
+build
+dist
+dist-*
+artifacts
+workspaces
+.pytest_cache
+.mypy_cache
+.ruff_cache

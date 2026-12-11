@@ -9,15 +9,16 @@ A native Python 3.12+ implementation of the 5-layer security mesh for AI-DevSecO
 - **Layer 3: Operational** - Shell command protection using `shlex` and `subprocess`
 - **Layer 4: AI Auditor** - LLM reasoning (DeepSeek-R1 via Ollama) with Pydantic guardrails
 - **Layer 5: Persistence** - SQLite SOC Ledger with cryptographic provenance chain
+- **Shared service** - Optional FastAPI + PostgreSQL API/worker with tenant RBAC, queue recovery, and digest-backed evidence
 
 ## Installation
 
 ```bash
 # Reproducible install with locked SHA-256 hashes (recommended)
-uv sync --extra dev --locked
+uv sync --extra dev --extra service --locked
 
 # Or editable install with pip
-pip install -e ".[dev]"
+pip install -e ".[dev,service]"
 ```
 
 ## Quick Start
@@ -64,6 +65,32 @@ python -m security_py --mode ADVISORY src/
 # Don't exit on critical
 python -m security_py --no-exit src/
 ```
+
+## Shared Service (Phase 4)
+
+```bash
+# Configure PostgreSQL, JWT_SECRET and SCAN_ROOT first
+export SECURITY_SERVICE_DATABASE_URL=postgresql+asyncpg://aida:aida-test@127.0.0.1:5432/aida
+export SECURITY_SERVICE_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export SECURITY_SERVICE_SCAN_ROOT=/srv/checkouts
+export SECURITY_SERVICE_ARTIFACT_ROOT=/srv/aida-artifacts
+export SECURITY_SERVICE_WORKSPACE_ROOT=/srv/aida-workspaces
+
+security-admin init-db
+security-admin create-tenant --slug acme --name "Acme" --admin-subject alice
+security-service --port 8080
+security-worker
+```
+
+The API serves OpenAPI at `/docs`, tenant JSON under `/api/v1`, and a dashboard at
+`/dashboard/{tenant}`. Repositories can be registered with a local `source_path`
+or a `clone_url`; set `SANDBOX_BACKEND=docker` with a pinned `SANDBOX_IMAGE` for
+untrusted checkouts. Scan requests may report model metadata, or set
+`LLM_ENABLED=true` to run Layer 4 locally and record model digests for drift.
+Administrators can manage members through the API or the dashboard; the last
+administrator cannot be removed or demoted. See
+[`docs/phase4-service.md`](../../docs/phase4-service.md) for authentication,
+RBAC, queue semantics, evidence verification, and telemetry redaction.
 
 ## Architecture
 

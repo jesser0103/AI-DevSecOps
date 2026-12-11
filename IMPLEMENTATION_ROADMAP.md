@@ -311,6 +311,27 @@ OpenTelemetry -> Prometheus/Grafana
 - A queued scan survives worker restart without duplicate evidence records.
 - The dashboard links findings to a commit, receipt, and remediation state.
 
+### Implementation status
+
+Phase 4 is implemented in `src/security_py/service`, `src/security_py/api`, and
+`src/security_py/workers`; see [`docs/phase4-service.md`](docs/phase4-service.md).
+The API and worker are separate processes, PostgreSQL claims use
+`FOR UPDATE SKIP LOCKED`, and evidence is re-verified against stored findings.
+Schema changes are versioned Alembic migrations, SARIF/SBOM blobs are stored in a
+filesystem or S3-compatible artifact store, workers clone queued commits into
+temporary workspaces, an optional Docker sandbox provides per-job isolation, and
+scan evidence records either pipeline-declared model metadata or an observed
+local Layer 4 model digest for drift. Administrators manage tenant membership
+through the API or CSRF-protected dashboard forms, and the last administrator
+cannot be removed or demoted. Prometheus metrics cover submissions, queue
+depth, attempts, duration, findings, evidence checks, HTTP traffic, and
+artifacts; `docker/observability` ships Prometheus, Grafana, Jaeger, and an
+OpenTelemetry collector. Operational hardening adds cooperative scan
+cancellation, JWT revocation by `jti`, per-host and per-credential rate limiting,
+offset pagination for every collection endpoint, and an explicit
+`security-admin prune-artifacts` retention command. CI runs the service suite in
+a dedicated PostgreSQL job.
+
 ## Phase 5 — Containerize, Then Deploy to Kubernetes
 
 **Goal:** Deliver a repeatable production deployment and policy-enforced
