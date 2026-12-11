@@ -1,5 +1,9 @@
 .git
+.github
 .venv
+.env
+.env.*
+!.env.example
 **/__pycache__
 **/*.pyc
 build
@@ -10,3 +14,11 @@ workspaces
 .pytest_cache
 .mypy_cache
 .ruff_cache
+tests
+docs
+scripts
+docker/fixtures
+docker/observability
+IMPLEMENTATION_ROADMAP.md
+README.md
+compose.yaml

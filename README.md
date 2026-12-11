@@ -150,6 +150,21 @@ Prometheus, Grafana, and OTLP trace collection. See
 [`docs/phase4-service.md`](docs/phase4-service.md) for RBAC, queue recovery,
 evidence verification, retention, telemetry redaction, and deployment details.
 
+#### Docker Compose
+
+A local container stack is available for the API, worker, PostgreSQL, and an
+optional Ollama profile:
+
+```bash
+cp .env.example .env          # set JWT_SECRET
+docker compose up -d --build
+docker compose --profile tools run --rm bootstrap
+uv run python scripts/compose_smoke.py
+```
+
+See [`docs/phase5-deployment.md`](docs/phase5-deployment.md) for image details,
+security notes, smoke-test steps, and the remaining Phase 5 work.
+
 ### Example Output
 
 ```

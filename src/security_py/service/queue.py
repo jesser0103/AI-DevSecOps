@@ -86,12 +86,13 @@ async def enqueue_scan(
 async def _find_by_key(
     session: AsyncSession, tenant_id: uuid.UUID, idempotency_key: str
 ) -> ScanJob | None:
-    return await session.scalar(
+    job: ScanJob | None = await session.scalar(
         select(ScanJob).where(
             ScanJob.tenant_id == tenant_id,
             ScanJob.idempotency_key == idempotency_key,
         )
     )
+    return job
 
 
 async def claim_job(
