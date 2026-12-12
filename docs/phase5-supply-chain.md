@@ -155,9 +155,10 @@ The `publish-image` job:
 
 Pull requests and non-`main` branches do not publish. They use the existing
 `container` job to build, scan, and smoke-test a local image. A manual
-`workflow_dispatch` run can exercise the publish path from a selected ref; the
-workflow identity of that ref is what Cosign records, so restrict production
-verification to the `main` or release-tag identity.
+`workflow_dispatch` run from `main` republishes the current commit; release tags
+can be re-run from the Actions UI. The workflow identity of the ref is what
+Cosign records, so production verification should allow only the `main` and
+release-tag identities.
 
 ## Current limits
 
