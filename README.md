@@ -163,7 +163,10 @@ uv run python scripts/compose_smoke.py
 ```
 
 See [`docs/phase5-deployment.md`](docs/phase5-deployment.md) for image details,
-security notes, smoke-test steps, and the remaining Phase 5 work.
+security notes, smoke-test steps, and the remaining Phase 5 work. Published
+`main` and release-tag images are digest-addressed, signed with Cosign, and
+attested with an SBOM and SLSA provenance; verification steps are in
+[`docs/phase5-supply-chain.md`](docs/phase5-supply-chain.md).
 
 ### Example Output
 

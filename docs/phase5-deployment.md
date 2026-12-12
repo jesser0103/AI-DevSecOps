@@ -139,12 +139,15 @@ The `container` CI job:
 The image scan is separate from the existing repository, dependency, and
 Python-distribution supply-chain jobs.
 
+Published `main` and version-tag images, Cosign keyless signatures, SBOMs, and
+provenance are documented in
+[`phase5-supply-chain.md`](phase5-supply-chain.md).
+
 ## Next Phase 5 steps
 
-- Publish digest-addressed images to GHCR.
-- Sign images with Cosign and attach provenance/SBOM attestations.
 - Add Kustomize/Helm base manifests and development, staging, and production
   overlays.
 - Add Argo CD applications, network policies, probes, resource limits, and
   managed PostgreSQL backups.
-- Add Kyverno audit policies, then selectively enforce them in production.
+- Add Kyverno audit policies, then selectively enforce them in production,
+  including verification of the Cosign identity and required attestations.
