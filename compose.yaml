@@ -1,0 +1,135 @@
+name: aida-service
+
+# Local development stack for the API, worker, PostgreSQL, and an optional
+# Ollama service. Production images and manifests are built in later Phase 5
+# steps; this file is not a production deployment.
+
+x-service-base: &service-base
+  image: ${AIDA_SERVICE_IMAGE:-aida-service:local}
+  build:
+    context: .
+    dockerfile: docker/service.Dockerfile
+  environment:
+    SECURITY_SERVICE_DATABASE_URL: ${SECURITY_SERVICE_DATABASE_URL:-postgresql+asyncpg://aida:aida-test@postgres:5432/aida}
+    SECURITY_SERVICE_JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env or the environment}
+    SECURITY_SERVICE_SCAN_ROOT: /data/checkouts
+    SECURITY_SERVICE_ARTIFACT_ROOT: /data/artifacts
+    SECURITY_SERVICE_WORKSPACE_ROOT: /data/workspaces
+    SECURITY_SERVICE_SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+    SECURITY_SERVICE_SANDBOX_BACKEND: ${SANDBOX_BACKEND:-process}
+    SECURITY_SERVICE_LLM_ENABLED: ${LLM_ENABLED:-false}
+    SECURITY_SERVICE_LLM_BASE_URL: ${LLM_BASE_URL:-http://ollama:11434}
+    SECURITY_SERVICE_METRICS_ENABLED: ${METRICS_ENABLED:-false}
+    SECURITY_SERVICE_WORKER_METRICS_ADDRESS: 0.0.0.0
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,noexec,nosuid,nodev
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  volumes:
+    - artifacts:/data/artifacts
+    - workspaces:/data/workspaces
+    - checkouts:/data/checkouts
+    - ./docker/fixtures/smoke:/data/checkouts/smoke:ro
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+    environment:
+      POSTGRES_USER: aida
+      POSTGRES_PASSWORD: aida-test
+      POSTGRES_DB: aida
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aida -d aida"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  migrate:
+    <<: *service-base
+    command: ["security-admin", "migrate"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *service-base
+    command: ["security-service", "--host", "0.0.0.0", "--port", "8080"]
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *service-base
+    command: ["security-worker"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; os.kill(1, 0)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  bootstrap:
+    <<: *service-base
+    profiles: ["tools"]
+    command:
+      - security-admin
+      - create-tenant
+      - --slug
+      - ${AIDA_TENANT:-demo}
+      - --name
+      - ${AIDA_TENANT_NAME:-Demo}
+      - --admin-subject
+      - ${AIDA_ADMIN_SUBJECT:-demo-admin}
+    restart: "no"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  ollama:
+    image: ollama/ollama:0.40.22@sha256:d7edb5650ebf7affccf385e66c64dd65c73bb4d49b8d56f9d1250f5873ffcc06
+    profiles: ["llm"]
+    ports:
+      - "127.0.0.1:${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  artifacts:
+  workspaces:
+  checkouts:
+  pgdata:
+  ollama-models:

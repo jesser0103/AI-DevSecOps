@@ -100,6 +100,278 @@ jobs:
       - name: Run service tests against PostgreSQL
         run: uv run --locked pytest tests/service -v
 
+  container:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      JWT_SECRET: compose-ci-only-secret-at-least-32-characters
+      AIDA_SERVICE_IMAGE: aida-service:ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+
+      - name: Build service image
+        run: docker build --file docker/service.Dockerfile --tag aida-service:ci .
+
+      - name: Verify image entrypoints
+        run: |
+          docker run --rm --read-only --tmpfs /tmp aida-service:ci security-admin --help
+          docker run --rm --read-only --tmpfs /tmp aida-service:ci security-worker --help
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: aida-service:ci
+          scanners: vuln,secret
+          version: v0.70.0
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          format: sarif
+          output: trivy-image.sarif
+          exit-code: "0"
+
+      - name: Scan Dockerfiles and Compose with Trivy
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          version: v0.70.0
+          severity: HIGH,CRITICAL
+          format: sarif
+          output: trivy-config.sarif
+          exit-code: "0"
+          skip-setup-trivy: "true"
+
+      - name: Enforce CRITICAL image findings
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: aida-service:ci
+          scanners: vuln,secret
+          version: v0.70.0
+          severity: CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"
+          skip-setup-trivy: "true"
+
+      - name: Generate image SBOM
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: aida-service:ci
+          format: cyclonedx
+          output: service-image-sbom.cdx.json
+          exit-code: "0"
+          skip-setup-trivy: "true"
+
+      - name: Upload image SARIF to GitHub code scanning
+        if: >-
+          always() &&
+          hashFiles('trivy-image.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-service-image
+          wait-for-processing: false
+
+      - name: Upload configuration SARIF to GitHub code scanning
+        if: >-
+          always() &&
+          hashFiles('trivy-config.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
+        with:
+          sarif_file: trivy-config.sarif
+          category: trivy-container-config
+          wait-for-processing: false
+
+      - name: Upload image security reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: service-image-security
+          path: |
+            trivy-image.sarif
+            trivy-config.sarif
+            service-image-sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Start Compose stack
+        run: |
+          docker compose up -d --no-build
+          docker compose --profile tools run --rm bootstrap
+
+      - name: Run end-to-end Compose smoke test
+        run: python3 scripts/compose_smoke.py
+
+      - name: Collect Compose diagnostics
+        if: failure()
+        run: |
+          docker compose ps --all > compose-diagnostics.txt
+          docker compose logs --no-color --tail=300 >> compose-diagnostics.txt
+
+      - name: Upload Compose diagnostics
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: compose-diagnostics
+          path: compose-diagnostics.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Stop Compose stack
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+  publish-image:
+    needs: [quality, service, custom-scan, supply-chain, container]
+    # Feature branches and pull requests use the container job only. A manual
+    # dispatch may republish main, but it cannot publish from a feature branch.
+    if: >-
+      (github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve lowercase GHCR image name
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,format=long
+            type=ref,event=branch,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+
+      - name: Build and push the service image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/service.Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max,builder-id=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Record digest and extract provenance
+        env:
+          BUILD_METADATA: ${{ steps.build.outputs.metadata }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
+          metadata_digest=$(jq -r '."containerimage.digest"' <<<"$BUILD_METADATA")
+          test "$metadata_digest" = "$DIGEST"
+          IMAGE_REF="${IMAGE_NAME}@${DIGEST}"
+          echo "IMAGE_REF=$IMAGE_REF" >> "$GITHUB_ENV"
+          echo "$IMAGE_REF" > service-image-reference.txt
+          printf '%s' "$BUILD_METADATA" > service-image-build-metadata.json
+          printf '%s' "$BUILD_METADATA" \
+            | jq -e '."buildx.build.provenance"' > service-image-provenance.json
+          jq -e '.materials | length > 0' service-image-provenance.json > /dev/null
+          jq -e '.invocation.configSource' service-image-provenance.json > /dev/null
+          {
+            echo "## Published image"
+            echo ""
+            echo '```text'
+            echo "$IMAGE_REF"
+            echo '```'
+            echo ""
+            echo "Tags:"
+            echo ""
+            echo '```text'
+            echo "$IMAGE_TAGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate CycloneDX SBOM for the pushed image
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_REF }}
+          format: cyclonedx
+          output: service-image-sbom.cdx.json
+          version: v0.70.0
+          exit-code: "0"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Sign and attest the image
+        run: |
+          set -euo pipefail
+          cosign sign --yes "$IMAGE_REF"
+          cosign attest --yes --type cyclonedx \
+            --predicate service-image-sbom.cdx.json "$IMAGE_REF"
+          cosign attest --yes --type slsaprovenance \
+            --predicate service-image-provenance.json "$IMAGE_REF"
+
+      - name: Verify the signature and attestations
+        run: |
+          set -euo pipefail
+          identity="https://github.com/${GITHUB_WORKFLOW_REF}"
+          issuer="https://token.actions.githubusercontent.com"
+          cosign verify \
+            --certificate-identity "$identity" \
+            --certificate-oidc-issuer "$issuer" \
+            "$IMAGE_REF"
+          cosign verify-attestation --type cyclonedx \
+            --certificate-identity "$identity" \
+            --certificate-oidc-issuer "$issuer" \
+            "$IMAGE_REF"
+          cosign verify-attestation --type slsaprovenance \
+            --certificate-identity "$identity" \
+            --certificate-oidc-issuer "$issuer" \
+            "$IMAGE_REF"
+
+      - name: Upload signed image evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: service-image-evidence-${{ github.sha }}
+          path: |
+            service-image-reference.txt
+            service-image-build-metadata.json
+            service-image-provenance.json
+            service-image-sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 30
+
   custom-scan:
     runs-on: ubuntu-latest
     permissions:
@@ -359,7 +631,7 @@ jobs:
           retention-days: 30
 
   release:
-    needs: [attest]
+    needs: [attest, publish-image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -377,6 +649,12 @@ jobs:
         with:
           name: security-evidence-${{ github.sha }}
           path: release/evidence
+
+      - name: Download signed image evidence
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: service-image-evidence-${{ github.sha }}
+          path: release/image
 
       - name: Download custom SARIF report
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
@@ -399,6 +677,9 @@ jobs:
             release/dist/*
             release/evidence/sbom.cdx.json
             release/evidence/security-receipt.json
+            release/image/service-image-reference.txt
+            release/image/service-image-provenance.json
+            release/image/service-image-sbom.cdx.json
             release/sarif/custom/security-results.sarif
             release/sarif/trivy/trivy-results.sarif
           )
@@ -407,5 +688,5 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
               --title "$GITHUB_REF_NAME" \
-              --notes "Security evidence: CycloneDX SBOM, custom scanner SARIF, Trivy SARIF, and verified digest-backed security receipt."
+              --notes "Security evidence: signed digest-pinned container image, CycloneDX SBOM, SLSA provenance, custom scanner SARIF, Trivy SARIF, and verified digest-backed security receipt."
           fi

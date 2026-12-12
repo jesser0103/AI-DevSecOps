@@ -2,10 +2,9 @@
 #
 #   docker build -f docker/scanner.Dockerfile -t aida-scanner:local .
 #
-# Phase 5 replaces the floating base tag with a digest-pinned image and adds
-# SBOM/provenance/signature steps.
+# Update the base digest deliberately and rebuild the image before use.
 
-FROM python:3.13-slim
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
