@@ -198,7 +198,8 @@ workload:
    `ai-devsecops-prod`, while the signed `aida-good` fixture is admitted.
 
 Record the policy names, fixture resources, digest, and report results with the
-release evidence.
+release evidence. A worked run from a disposable cluster is recorded in
+[`phase5-acceptance.md`](phase5-acceptance.md).
 
 ## Audit first, then enforce production
 

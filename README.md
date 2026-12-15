@@ -189,7 +189,9 @@ PolicyReports have been reviewed. Every overlay deploys the service by digest;
 CI validates the manifests, schemas, and policy fixtures before publishing a new
 signed image. See
 [`docs/phase5-kubernetes.md`](docs/phase5-kubernetes.md) for prerequisites,
-secrets, the audit-to-enforce acceptance flow, and promotion steps.
+secrets, the audit-to-enforce acceptance flow, and promotion steps, and
+[`docs/phase5-acceptance.md`](docs/phase5-acceptance.md) for a recorded
+disposable-cluster acceptance run.
 
 ### Example Output
 
