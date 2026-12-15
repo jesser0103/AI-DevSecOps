@@ -11,12 +11,16 @@ metadata:
     security.aida.io/owner: platform-security
     security.aida.io/data-classification: confidential
   annotations:
-    argocd.argoproj.io/hook: PreSync
-    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    # Argo applies the in-cluster data stores in wave -2 and runs this Job in
+    # wave -1, so the schema is current before the API and worker start in
+    # wave 0. Force and Replace let Argo recreate the completed immutable Job
+    # when the pinned image changes. No TTL: the completed Job stays as the
+    # record that the schema was migrated.
+    argocd.argoproj.io/sync-wave: "-1"
+    argocd.argoproj.io/sync-options: Force=true,Replace=true
 spec:
   backoffLimit: 2
   activeDeadlineSeconds: 600
-  ttlSecondsAfterFinished: 300
   template:
     metadata:
       labels:
@@ -44,9 +48,9 @@ spec:
           imagePullPolicy: IfNotPresent
           command: ["security-admin"]
           args: ["migrate"]
-          # PreSync runs before the main sync creates the ConfigMap, so this
-          # hook reads only the out-of-band service Secret. It needs the
-          # database URL and JWT configuration, not the runtime ConfigMap.
+          # The runtime ConfigMap is applied in wave 0, after this Job, so it
+          # reads only the out-of-band service Secret. It needs the database
+          # URL and JWT configuration, not the runtime ConfigMap.
           envFrom:
             - secretRef:
                 name: aida-service-secrets

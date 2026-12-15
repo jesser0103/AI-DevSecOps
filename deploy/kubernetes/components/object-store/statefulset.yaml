@@ -11,6 +11,8 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
     security.aida.io/owner: platform-security
     security.aida.io/data-classification: confidential
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
 spec:
   serviceName: aida-object-store
   replicas: 1

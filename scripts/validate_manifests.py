@@ -66,6 +66,11 @@ def metadata(document: Document) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def annotations(document: Document) -> dict[str, Any]:
+    value = metadata(document).get("annotations")
+    return value if isinstance(value, dict) else {}
+
+
 def workload_pod_spec(document: Document) -> dict[str, Any] | None:
     if document.value.get("kind") not in WORKLOAD_KINDS:
         return None
@@ -293,6 +298,77 @@ def validate_storage(documents: list[Document], environment: str) -> None:
         )
 
 
+def validate_sync_order(documents: list[Document], environment: str) -> None:
+    namespace_suffix = "prod" if environment == "production" else environment
+    by_kind_name = {
+        (document.value.get("kind"), metadata(document).get("name")): document
+        for document in documents
+    }
+
+    namespace = by_kind_name.get(("Namespace", f"ai-devsecops-{namespace_suffix}"))
+    require(namespace is not None, f"{environment}: Namespace was not found")
+    require(
+        annotations(namespace).get("argocd.argoproj.io/sync-wave") == "-3",
+        f"{environment}: Namespace must be applied in sync wave -3",
+    )
+
+    if environment != "production":
+        for store in ("aida-postgres", "aida-object-store"):
+            for kind in ("StatefulSet", "Service"):
+                document = by_kind_name.get((kind, store))
+                require(document is not None, f"{environment}: {kind} {store} was not found")
+                require(
+                    annotations(document).get("argocd.argoproj.io/sync-wave") == "-2",
+                    f"{environment}: {kind} {store} must be ready before the migration (wave -2)",
+                )
+        bucket = by_kind_name.get(("Job", "aida-object-store-bucket"))
+        require(bucket is not None, f"{environment}: bucket initializer was not found")
+        require(
+            annotations(bucket).get("argocd.argoproj.io/hook") == "PostSync",
+            f"{environment}: bucket initializer must remain a PostSync hook",
+        )
+
+    service_account = by_kind_name.get(("ServiceAccount", "aida-service"))
+    require(service_account is not None, f"{environment}: aida-service account was not found")
+    require(
+        annotations(service_account).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{environment}: service account must exist before the migration (wave -2)",
+    )
+
+    network_policies = [d for d in documents if d.value.get("kind") == "NetworkPolicy"]
+    require(network_policies, f"{environment}: network policies were not found")
+    for policy in network_policies:
+        name = metadata(policy).get("name", "<unnamed>")
+        require(
+            annotations(policy).get("argocd.argoproj.io/sync-wave") == "-2",
+            f"{environment}: network policy {name} must be applied in wave -2",
+        )
+
+    migrate = by_kind_name.get(("Job", "aida-migrate"))
+    require(migrate is not None, f"{environment}: migration Job was not found")
+    migrate_annotations = annotations(migrate)
+    require(
+        migrate_annotations.get("argocd.argoproj.io/sync-wave") == "-1",
+        f"{environment}: migration Job must run in sync wave -1",
+    )
+    sync_options = {
+        item.strip()
+        for item in migrate_annotations.get("argocd.argoproj.io/sync-options", "").split(",")
+    }
+    require(
+        {"Force=true", "Replace=true"} <= sync_options,
+        f"{environment}: migration Job must use Force=true,Replace=true",
+    )
+    require(
+        "argocd.argoproj.io/hook" not in migrate_annotations,
+        f"{environment}: migration Job must be a sync resource, not a hook",
+    )
+    require(
+        migrate.value.get("spec", {}).get("ttlSecondsAfterFinished") is None,
+        f"{environment}: migration Job must not expire before the next release",
+    )
+
+
 def validate_kyverno(documents: list[Document], mode: str) -> None:
     policies = [d for d in documents if d.value.get("kind") in POLICY_KINDS]
     require(len(policies) == 4, f"{mode}: expected four Kyverno policies")
@@ -427,6 +503,7 @@ def main() -> int:
             validate_kubernetes(documents, environment)
             validate_app_image(documents, environment)
             validate_storage(documents, environment)
+            validate_sync_order(documents, environment)
             print(f"kubernetes/{environment}: ok")
 
         for mode in ("audit", "enforce"):

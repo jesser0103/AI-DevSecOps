@@ -165,12 +165,19 @@ AIDA_NAMESPACE=ai-devsecops-staging AIDA_BOOTSTRAP_TENANT=1 \
   ./deploy/kubernetes/bootstrap-secrets.sh
 ```
 
-The migration Job is annotated as an Argo CD `PreSync` hook, so schema changes
-run before the API and worker Deployments roll out. It reads only the
-out-of-band `aida-service-secrets` Secret because the ConfigMap is created in
-the main sync phase. The object-store bucket initializer is a `PostSync` hook;
-it recreates the bucket if needed and is replaced when the service digest
-changes.
+Resources are ordered with Argo CD sync waves: the Namespace is applied first
+(wave -3), then the service account, data Services, in-cluster PostgreSQL,
+object store, and network policies (wave -2), then the migration Job
+(wave -1), and finally the runtime ConfigMap, application Services, API,
+worker, ingress, and disruption budget (wave 0). Argo waits for each wave to
+become healthy, so a fresh staging install does not race the database. The
+migration Job is a normal sync resource with `Force=true,Replace=true`, which
+lets Argo recreate the completed immutable Job when the pinned image changes;
+it has no TTL, so the completed Job remains as the deployment record. It reads
+only the out-of-band `aida-service-secrets` Secret because the runtime
+ConfigMap is applied in wave 0. The object-store bucket initializer is a
+`PostSync` hook; it waits for the object store and recreates the bucket if
+needed.
 
 ## Staging acceptance
 
