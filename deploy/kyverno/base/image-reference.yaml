@@ -1,0 +1,48 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: aida-image-reference
+  annotations:
+    policies.kyverno.io/title: Require approved digest-pinned images
+    policies.kyverno.io/category: Supply Chain
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/subject: Pod
+    policies.kyverno.io/description: >-
+      Require the AI DevSecOps service to use an image from the approved GHCR
+      repository pinned by sha256 digest. Mutable tags are never accepted.
+spec:
+  # The enforce overlay switches this to Fail for production.
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 15
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+    objectSelector:
+      matchLabels:
+        app.kubernetes.io/part-of: ai-devsecops
+  matchConditions:
+    - name: aida-environment
+      expression: >-
+        object.metadata.namespace in
+          ['ai-devsecops-dev', 'ai-devsecops-staging', 'ai-devsecops-prod']
+  validations:
+    - expression: >-
+        (object.spec.containers +
+          object.spec.?initContainers.orValue([]) +
+          object.spec.?ephemeralContainers.orValue([])).all(c,
+          c.image.matches(
+            '^ghcr\\.io/jesser0103/ai-devsecops@sha256:[a-f0-9]{64}$'))
+      message: >-
+        Every service container image must come from
+        ghcr.io/jesser0103/ai-devsecops and must be pinned by sha256 digest.

@@ -1,0 +1,14 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aida-default-deny
+  labels:
+    app.kubernetes.io/name: aida-network-policy
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/part-of: ai-devsecops
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress

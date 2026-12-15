@@ -1,13 +1,13 @@
 # Phase 5: Container and deployment
 
-Phase 5 turns the shared service into a repeatable deployment. Steps 1 and 2
-are implemented here:
+Phase 5 turns the shared service into a repeatable deployment. This document
+covers Steps 1 and 2:
 
 1. a multi-stage service image for both the API and worker;
 2. a local Docker Compose stack with PostgreSQL and an optional Ollama profile.
 
-Kubernetes, GitOps, image signing, and Kyverno enforcement are later Phase 5
-steps and are not covered by this stack.
+Kubernetes, GitOps, and Kyverno enforcement are covered in
+[`phase5-kubernetes.md`](phase5-kubernetes.md).
 
 ## Service image
 
@@ -143,11 +143,12 @@ Published `main` and version-tag images, Cosign keyless signatures, SBOMs, and
 provenance are documented in
 [`phase5-supply-chain.md`](phase5-supply-chain.md).
 
-## Next Phase 5 steps
+## Kubernetes and GitOps
 
-- Add Kustomize/Helm base manifests and development, staging, and production
-  overlays.
-- Add Argo CD applications, network policies, probes, resource limits, and
-  managed PostgreSQL backups.
-- Add Kyverno audit policies, then selectively enforce them in production,
-  including verification of the Cosign identity and required attestations.
+The Kubernetes path is implemented in
+[`phase5-kubernetes.md`](phase5-kubernetes.md): Kustomize overlays for
+development, staging, and production; in-cluster PostgreSQL and S3-compatible
+object storage for development/staging; Argo CD applications; digest-pinned
+images; and Kyverno audit-to-enforce promotion. The `manifests` CI job builds
+every overlay, validates the security contract, runs `kubeconform`, and executes
+the Kyverno policy tests before any image can be published.

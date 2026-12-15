@@ -1,0 +1,54 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: ai-devsecops-prod
+
+resources:
+  - namespace.yaml
+  - ../../base
+  - ingress.yaml
+  - pdb.yaml
+
+images:
+  - name: ghcr.io/jesser0103/ai-devsecops
+    newName: ghcr.io/jesser0103/ai-devsecops
+    digest: sha256:ec7af68ba15f35e00f45437b3137e480596fcb28fbb3695d7d013f5aa9f877d1
+
+replicas:
+  - name: aida-api
+    count: 3
+  - name: aida-worker
+    count: 4
+
+patches:
+  - path: configmap-patch.yaml
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: aida-app-egress
+    path: app-egress-patch.yaml
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: aida-api
+    path: topology-api-patch.yaml
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: aida-worker
+    path: topology-worker-patch.yaml
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: aida-api
+    path: sizing-api-patch.yaml
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: aida-worker
+    path: sizing-worker-patch.yaml

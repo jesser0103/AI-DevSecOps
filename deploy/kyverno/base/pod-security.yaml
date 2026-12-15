@@ -1,0 +1,108 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: aida-pod-security
+  annotations:
+    policies.kyverno.io/title: Require restricted pod security
+    policies.kyverno.io/category: Pod Security
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/subject: Pod
+    policies.kyverno.io/description: >-
+      Apply the core Kubernetes restricted Pod Security Standard controls to AI
+      DevSecOps service pods. Development and staging violations are reported;
+      production violations are blocked.
+spec:
+  # The enforce overlay switches this to Fail for production.
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 15
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+    objectSelector:
+      matchLabels:
+        app.kubernetes.io/part-of: ai-devsecops
+  matchConditions:
+    - name: aida-environment
+      expression: >-
+        object.metadata.namespace in
+          ['ai-devsecops-dev', 'ai-devsecops-staging', 'ai-devsecops-prod']
+  validations:
+    - expression: >-
+        (has(object.spec.securityContext) &&
+          has(object.spec.securityContext.runAsNonRoot) &&
+          object.spec.securityContext.runAsNonRoot == true) ||
+        (object.spec.containers +
+          object.spec.?initContainers.orValue([])).all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.runAsNonRoot) &&
+          c.securityContext.runAsNonRoot == true)
+      message: Pods and containers must run as a non-root user.
+    - expression: >-
+        (has(object.spec.securityContext) &&
+          has(object.spec.securityContext.seccompProfile) &&
+          object.spec.securityContext.seccompProfile.type in
+            ['RuntimeDefault', 'Localhost']) ||
+        (object.spec.containers +
+          object.spec.?initContainers.orValue([])).all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.seccompProfile) &&
+          c.securityContext.seccompProfile.type in
+            ['RuntimeDefault', 'Localhost'])
+      message: >-
+        Pods must set a RuntimeDefault or Localhost seccomp profile at the pod
+        or container level.
+    - expression: >-
+        (object.spec.containers +
+          object.spec.?initContainers.orValue([])).all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.allowPrivilegeEscalation) &&
+          c.securityContext.allowPrivilegeEscalation == false)
+      message: Containers must set allowPrivilegeEscalation to false.
+    - expression: >-
+        (object.spec.containers +
+          object.spec.?initContainers.orValue([])).all(c,
+          !has(c.securityContext) ||
+          !has(c.securityContext.privileged) ||
+          c.securityContext.privileged == false)
+      message: Privileged containers are not allowed.
+    - expression: >-
+        (object.spec.containers +
+          object.spec.?initContainers.orValue([])).all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.capabilities) &&
+          has(c.securityContext.capabilities.drop) &&
+          c.securityContext.capabilities.drop.exists(d, d == 'ALL'))
+      message: Containers must drop all Linux capabilities.
+    - expression: >-
+        (object.spec.containers +
+          object.spec.?initContainers.orValue([])).all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.readOnlyRootFilesystem) &&
+          c.securityContext.readOnlyRootFilesystem == true)
+      message: Containers must use a read-only root filesystem.
+    - expression: >-
+        (!has(object.spec.hostNetwork) || object.spec.hostNetwork == false) &&
+        (!has(object.spec.hostPID) || object.spec.hostPID == false) &&
+        (!has(object.spec.hostIPC) || object.spec.hostIPC == false)
+      message: Host namespaces are not allowed.
+    - expression: >-
+        (!has(object.spec.volumes) ||
+          object.spec.volumes.all(v, !has(v.hostPath)))
+      message: HostPath volumes are not allowed.
+    - expression: >-
+        (object.spec.containers +
+          object.spec.?initContainers.orValue([])).all(c,
+          !has(c.ports) ||
+          c.ports.all(p, !has(p.hostPort)))
+      message: Host ports are not allowed.

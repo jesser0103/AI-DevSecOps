@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Development and staging use an in-cluster S3-compatible object store so the
+# API and worker can share artifacts without a ReadWriteMany volume. The
+# service image is used for the one-shot bucket initializer, so the overlay's
+# digest pin applies to it as well.
+resources:
+  - service.yaml
+  - statefulset.yaml
+  - networkpolicy.yaml
+  - bucket-job.yaml

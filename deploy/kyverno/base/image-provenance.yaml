@@ -1,0 +1,93 @@
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: aida-image-provenance
+  annotations:
+    policies.kyverno.io/title: Verify signed image provenance
+    policies.kyverno.io/category: Supply Chain
+    policies.kyverno.io/severity: critical
+    policies.kyverno.io/subject: Pod
+    policies.kyverno.io/description: >-
+      Require the AI DevSecOps service image to be signed by the release
+      workflow and to carry a signed CycloneDX SBOM and BuildKit provenance
+      attestation.
+spec:
+  # Audit policies must not block admission when verification itself errors.
+  # The enforce overlay switches this to Fail for production.
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 30
+  validationActions:
+    - Audit
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+    objectSelector:
+      matchLabels:
+        app.kubernetes.io/part-of: ai-devsecops
+  matchConditions:
+    - name: aida-environment
+      expression: >-
+        object.metadata.namespace in
+          ['ai-devsecops-dev', 'ai-devsecops-staging', 'ai-devsecops-prod']
+  matchImageReferences:
+    - glob: ghcr.io/jesser0103/ai-devsecops*
+  validationConfigurations:
+    mutateDigest: false
+    verifyDigest: true
+  attestors:
+    - name: github
+      cosign:
+        keyless:
+          identities:
+            - subject: https://github.com/jesser0103/AI-DevSecOps/.github/workflows/ci.yml@refs/heads/main
+              issuer: https://token.actions.githubusercontent.com
+        ctlog:
+          url: https://rekor.sigstore.dev
+  attestations:
+    - name: sbom
+      intoto:
+        type: https://cyclonedx.org/bom
+    - name: provenance
+      intoto:
+        type: https://slsa.dev/provenance/v0.2
+  validations:
+    - expression: >-
+        images.containers.map(image,
+          verifyImageSignatures(image, [attestors.github])).all(e, e > 0)
+      message: >-
+        The service image must be signed by the release workflow at
+        .github/workflows/ci.yml on main.
+    - expression: >-
+        images.containers.map(image,
+          verifyAttestationSignatures(image, attestations.sbom,
+            [attestors.github])).all(e, e > 0) &&
+        images.containers.map(image,
+          extractPayload(image, attestations.sbom).predicate.bomFormat ==
+            'CycloneDX').all(e, e)
+      message: >-
+        The service image must have a signed CycloneDX SBOM attestation.
+    - expression: >-
+        images.containers.map(image,
+          verifyAttestationSignatures(image, attestations.provenance,
+            [attestors.github])).all(e, e > 0) &&
+        images.containers.map(image,
+          extractPayload(image, attestations.provenance).predicate.buildType ==
+            'https://mobyproject.org/buildkit@v1').all(e, e) &&
+        images.containers.map(image,
+          extractPayload(image, attestations.provenance).predicate.builder.id.matches(
+            '^https://github.com/jesser0103/AI-DevSecOps/actions/runs/[0-9]+$')).all(e, e)
+      message: >-
+        The service image must have a signed BuildKit provenance attestation
+        created by a GitHub Actions run in this repository.

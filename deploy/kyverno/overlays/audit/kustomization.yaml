@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Audit-only policies for development and staging. Install this overlay first,
+# review the PolicyReports, then promote the same policies to production by
+# installing the enforce overlay.
+resources:
+  - ../../base
+
+nameSuffix: -audit
+
+patches:
+  - target:
+      group: policies.kyverno.io
+      version: v1
+    patch: |-
+      - op: replace
+        path: /spec/matchConditions/0/expression
+        value: >-
+          object.metadata.namespace in
+            ['ai-devsecops-dev', 'ai-devsecops-staging']

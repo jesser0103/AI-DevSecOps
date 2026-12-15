@@ -1,0 +1,23 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: aida-dev
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: ai-devsecops
+  source:
+    repoURL: https://github.com/jesser0103/AI-DevSecOps.git
+    targetRevision: main
+    path: deploy/kubernetes/overlays/dev
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: ai-devsecops-dev
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - PrunePropagationPolicy=foreground
+      - PruneLast=true

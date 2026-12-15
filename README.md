@@ -163,10 +163,33 @@ uv run python scripts/compose_smoke.py
 ```
 
 See [`docs/phase5-deployment.md`](docs/phase5-deployment.md) for image details,
-security notes, smoke-test steps, and the remaining Phase 5 work. Published
-`main` and release-tag images are digest-addressed, signed with Cosign, and
-attested with an SBOM and SLSA provenance; verification steps are in
+security notes, and smoke-test steps. Published `main` and release-tag images
+are digest-addressed, signed with Cosign, and attested with an SBOM and SLSA
+provenance; verification steps are in
 [`docs/phase5-supply-chain.md`](docs/phase5-supply-chain.md).
+
+#### Kubernetes and GitOps
+
+Phase 5 also deploys the same signed image with Kustomize, Argo CD, and Kyverno:
+
+```bash
+kubectl apply -f deploy/kubernetes/overlays/staging/namespace.yaml
+AIDA_NAMESPACE=ai-devsecops-staging AIDA_ENVIRONMENT=staging \
+  ./deploy/kubernetes/bootstrap-secrets.sh
+kubectl apply -k deploy/argocd
+argocd app sync aida-staging
+argocd app wait aida-staging --health
+```
+
+Development and staging use in-cluster PostgreSQL and an S3-compatible object
+store. Production is a manual promotion from the reviewed staging manifests and
+uses external PostgreSQL and S3. Kyverno starts in audit mode for development
+and staging, then enforces the same rules in production only after the
+PolicyReports have been reviewed. Every overlay deploys the service by digest;
+CI validates the manifests, schemas, and policy fixtures before publishing a new
+signed image. See
+[`docs/phase5-kubernetes.md`](docs/phase5-kubernetes.md) for prerequisites,
+secrets, the audit-to-enforce acceptance flow, and promotion steps.
 
 ### Example Output
 
@@ -210,9 +233,16 @@ AI-DevSecOps/
 │   ├── workers/                  # PostgreSQL queue worker (security-worker)
 │   ├── types/violations.py       # Data structures
 │   └── policies/allow_list.json  # Shell command allow list
+├── deploy/
+│   ├── argocd/                   # AppProject and environment/policy Applications
+│   ├── kubernetes/               # Kustomize base, overlays, and in-cluster components
+│   └── kyverno/                  # CEL policies, audit/enforce overlays, and tests
 ├── docs/
 │   ├── benchmark-results.md      # Phase 2 offline benchmark & limitations
 │   ├── phase4-service.md         # Shared service: API, RBAC, queue, evidence
+│   ├── phase5-deployment.md      # Image, Compose stack, and smoke test
+│   ├── phase5-kubernetes.md      # GitOps, object storage, Kyverno acceptance
+│   ├── phase5-supply-chain.md    # Cosign signatures and attestations
 │   ├── security-receipts.md      # Receipt schema & supply-chain verification
 │   └── threat-model.md           # Assets, trust boundaries & controls
 ├── tests/
@@ -233,7 +263,9 @@ AI-DevSecOps/
 │   └── Lesson13_Model_Bridge.md       # AI Supply Chain & Provenance
 ├── scripts/
 │   ├── benchmark_adversarial_corpus.py   # Offline corpus benchmark runner
-│   └── model_verify.py           # AI model supply chain verification
+│   ├── compose_smoke.py          # Compose end-to-end smoke test
+│   ├── model_verify.py           # AI model supply chain verification
+│   └── validate_manifests.py     # Kubernetes/Kyverno/Argo CD security contract
 ├── pyproject.toml                # Package configuration & dependencies
 └── uv.lock                       # Reproducible lockfile with SHA-256 hashes
 ```
@@ -538,9 +570,11 @@ vulnerabilities, secrets, licences, and misconfigurations, and audits the
 locked runtime graph with `pip-audit`. Trivy reports all severities and blocks
 HIGH or CRITICAL findings; its SARIF report is uploaded to Code Scanning and
 retained as a workflow artifact. Dependabot opens grouped weekly updates for
-both `uv` dependencies and GitHub Actions. The package build runs only after
-quality and security checks pass, then retains the wheel and source
-distribution as workflow artifacts. Pushes to `main` and version tags also
+both `uv` dependencies and GitHub Actions. The `manifests` job builds every
+Kustomize overlay, validates the deployment security contract, runs
+`kubeconform`, and executes the Kyverno policy tests. The package build runs only
+after quality, security, and manifest checks pass, then retains the wheel and
+source distribution as workflow artifacts. Pushes to `main` and version tags also
 receive a CycloneDX SBOM, a digest-backed security receipt, and GitHub
 build/SBOM/receipt attestations; pull requests do not publish attestations. The
 receipt is verified against the built distributions and every report before
