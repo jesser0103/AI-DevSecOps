@@ -15,11 +15,16 @@ manifests. It complements the reproducible checks in
 | Kyverno | v1.20.0 |
 | Argo CD CRDs | v2.13.0 |
 
-The signed `main` image under test is
+The signed `main` image used for the acceptance run is
 `ghcr.io/jesser0103/ai-devsecops@sha256:ec7af68ba15f35e00f45437b3137e480596fcb28fbb3695d7d013f5aa9f877d1`.
-That is the digest that the overlays and fixtures pin. Registry access was
-restored before the final production admission checks, so `good` and
-`wrong-identity` were evaluated against GHCR. The staging runtime replay used
+The merged `main` image
+`ghcr.io/jesser0103/ai-devsecops@sha256:f3c09ab700285305aee95097787d3d5e84c302b6206618033539da591f693c44`
+was published by `main` CI run
+[`49782540125`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/49782540125)
+and is now pinned in the overlays and fixtures. It passed the same Kyverno
+policy tests and production admission checks. Registry access was restored
+before the production admission checks, so `good` and `wrong-identity` were
+evaluated against GHCR. The staging runtime replay used
 locally tagged copies of the service, PostgreSQL, and VersityGW images; the
 committed overlays remain digest-pinned. The local acceptance cluster ran the
 Kyverno v1.20.0 Docker Hub mirror images (`sourcemation/*:1.20.0`); those
@@ -85,7 +90,7 @@ The enforce overlay was applied and all four policies became `Ready` with
 | Fixture | Result | Enforced by |
 |---|---|---|
 | `unsigned` | denied: image must be digest-pinned | image-reference-enforce |
-| `mutable-tag` | denied: image must be digest-pinned | image-reference-enforce |
+| `mutable-tag` | denied: image does not have a digest | image-provenance-enforce |
 | `privileged` | denied: violates restricted Pod Security | Pod Security Admission |
 | `privileged-init` | denied: violates restricted Pod Security | Pod Security Admission |
 | `good` | admitted | image provenance, image reference, and restricted Pod Security |
@@ -137,11 +142,11 @@ not installed in the disposable cluster because it had no GitHub access, so a
 live repository sync was not performed. The wave ordering above was replayed
 with `kubectl` in the same order and proved the dependency chain.
 
-## Follow-up
+## Pinned main image
 
-- Publish the signed image for the merged `main` commit in a follow-up pull
-  request that updates the pinned digest in the three overlays and the `good`
-  fixture.
+- The merged `main` image
+  `ghcr.io/jesser0103/ai-devsecops@sha256:f3c09ab700285305aee95097787d3d5e84c302b6206618033539da591f693c44`
+  is pinned in the three overlays and the positive fixtures.
 - A live Argo CD sync was not performed in the disposable cluster because the
   cluster did not run Argo CD controllers. The wave ordering was replayed
   directly with `kubectl` in the same order.

@@ -39,7 +39,7 @@ mirror provides a supported MinIO build.
 All overlays pin the same signed `main` image by digest:
 
 ```text
-ghcr.io/jesser0103/ai-devsecops@sha256:ec7af68ba15f35e00f45437b3137e480596fcb28fbb3695d7d013f5aa9f877d1
+ghcr.io/jesser0103/ai-devsecops@sha256:f3c09ab700285305aee95097787d3d5e84c302b6206618033539da591f693c44
 ```
 
 That digest was published by the signed `main` workflow and verified with
