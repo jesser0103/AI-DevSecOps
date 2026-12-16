@@ -106,6 +106,9 @@ Results:
 - A boto3 call from the API pod listed the `aida-artifacts` bucket.
 - The completed migration Job remained in the namespace, with
   `argocd.argoproj.io/sync-options: Force=true,Replace=true` and no TTL.
+- Replacing the completed Job with `kubectl replace --force` reran the
+  migration in 8 seconds and logged `Database schema is ready.` again, so the
+  forced-replacement path is idempotent.
 
 ## GitOps objects
 
