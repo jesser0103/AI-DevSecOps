@@ -17,11 +17,15 @@ manifests. It complements the reproducible checks in
 
 The signed `main` image under test is
 `ghcr.io/jesser0103/ai-devsecops@sha256:ec7af68ba15f35e00f45437b3137e480596fcb28fbb3695d7d013f5aa9f877d1`.
-That is the digest that the overlays and fixtures pin. The runner had no GHCR
-access, so it used locally tagged copies of the service image and the same
-PostgreSQL and VersityGW images for the runtime checks. The committed
-overlays remain digest-pinned; only the rendered copy applied to the
-disposable cluster used local tags.
+That is the digest that the overlays and fixtures pin. Registry access was
+restored before the final production admission checks, so `good` and
+`wrong-identity` were evaluated against GHCR. The staging runtime replay used
+locally tagged copies of the service, PostgreSQL, and VersityGW images; the
+committed overlays remain digest-pinned. The local acceptance cluster ran the
+Kyverno v1.20.0 Docker Hub mirror images (`sourcemation/*:1.20.0`); those
+mirror images lacked a CA bundle and pointed `HOME` at read-only `/nonexistent`,
+so the disposable controllers were given the node CA bundle and a writable
+sigstore cache path. No repository manifest was changed.
 
 ## Static validation
 
@@ -30,11 +34,22 @@ disposable cluster used local tags.
 - `kustomize build` plus `kubeconform -strict` against Kubernetes 1.31:
   19/19 valid resources in `dev`, 20/20 in `staging`, and 15/15 in
   `production`.
-- `kyverno test deploy/kyverno/tests --require-tests`: 13/16. The three
-  `aida-image-provenance` checks failed with
-  `failed to get imagedata: Get "https://ghcr.io/v2/"` because the runner had
-  no registry access. The other 13 checks, including the init-container
-  fixtures, passed. CI has registry access and runs the full 16 checks.
+- `kyverno test deploy/kyverno/tests --require-tests`: 16/16 with registry
+  access. With GHCR unreachable the first run was 13/16 because the three
+  `aida-image-provenance` checks returned a registry lookup error; those three
+  now pass. `wrong-identity` fails verification because its keyless
+  certificate SAN is
+  `https://github.com/jesser0103/AI-DevSecOps/.github/workflows/ci.yml@refs/heads/phase5/containerize`
+  instead of the required `refs/heads/main` identity.
+- CI run
+  [`49780055079`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/49780055079)
+  passed `quality`, `service`, `custom-scan`, `supply-chain`, `manifests`,
+  `container`, and `build`. `manifests` runs the deployment contract
+  validator, Kustomize renders, kubeconform strict validation, and the
+  Kyverno tests.
+- The Trivy repository scan skips `deploy/kyverno/tests/resources` because
+  those fixtures intentionally violate pod security to exercise the admission
+  policies. All other repository findings remain enforced at HIGH/CRITICAL.
 
 ## Audit acceptance
 
@@ -64,24 +79,27 @@ confirms that the pod-security policy inspects init containers.
 
 The enforce overlay was applied and all four policies became `Ready` with
 `validationActions: [Deny]` and `failurePolicy: Fail`, scoped to
-`ai-devsecops-prod`. Applying the fixtures to production produced:
+`ai-devsecops-prod`. Applying the fixtures to production with
+`kubectl apply --dry-run=server` produced:
 
 | Fixture | Result | Enforced by |
 |---|---|---|
-| `unsigned` | denied: image has no digest | image-provenance |
-| `mutable-tag` | denied: image has no digest | image-provenance |
-| `privileged` | denied | restricted Pod Security Admission |
-| `privileged-init` | denied | restricted Pod Security Admission |
-| `good` | denied fail-closed while GHCR was unreachable | image-provenance |
-| `wrong-identity` | denied fail-closed while GHCR was unreachable | image-provenance |
+| `unsigned` | denied: image must be digest-pinned | image-reference-enforce |
+| `mutable-tag` | denied: image must be digest-pinned | image-reference-enforce |
+| `privileged` | denied: violates restricted Pod Security | Pod Security Admission |
+| `privileged-init` | denied: violates restricted Pod Security | Pod Security Admission |
+| `good` | admitted | image provenance, image reference, and restricted Pod Security |
+| `wrong-identity` | denied: keyless identity mismatch | image-provenance-enforce |
+
+The `wrong-identity` denial reported that the image is signed by the
+`refs/heads/phase5/containerize` workflow certificate, not the required
+`refs/heads/main` identity. The `good` image carries the main-workflow
+signature, CycloneDX SBOM attestation, and BuildKit provenance attestation and
+is admitted.
 
 Kyverno's pod-security policy also evaluates the privileged fixtures, as the
 audit reports show. In production, Pod Security Admission rejected those
 fixtures before the Kyverno webhook was called; both layers are intentional.
-
-The `good` and `wrong-identity` rows must be repeated with registry access;
-they do not demonstrate signature acceptance or identity rejection yet.
-Production is fail-closed in the meantime.
 
 ## Fresh staging data path
 
@@ -119,11 +137,11 @@ not installed in the disposable cluster because it had no GitHub access, so a
 live repository sync was not performed. The wave ordering above was replayed
 with `kubectl` in the same order and proved the dependency chain.
 
-## Remaining checks
+## Follow-up
 
-- Run the `manifests` CI job, including
-  `kyverno test deploy/kyverno/tests --require-tests` with GHCR access.
-- Publish the merged `main` image and update the pinned digest in all three
-  overlays in a follow-up pull request.
-- Repeat the `good` and `wrong-identity` production admission checks with
-  GHCR reachable to demonstrate signed-image admission and identity rejection.
+- Publish the signed image for the merged `main` commit in a follow-up pull
+  request that updates the pinned digest in the three overlays and the `good`
+  fixture.
+- A live Argo CD sync was not performed in the disposable cluster because the
+  cluster did not run Argo CD controllers. The wave ordering was replayed
+  directly with `kubectl` in the same order.
