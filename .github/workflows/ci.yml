@@ -500,6 +500,8 @@ jobs:
           format: sarif
           output: trivy-results.sarif
           exit-code: "0"
+          # Intentional negative fixtures for the Kyverno admission tests.
+          skip-dirs: deploy/kyverno/tests/resources
 
       - name: Enforce HIGH and CRITICAL findings
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
@@ -512,6 +514,8 @@ jobs:
           format: table
           exit-code: "1"
           skip-setup-trivy: "true"
+          # Intentional negative fixtures for the Kyverno admission tests.
+          skip-dirs: deploy/kyverno/tests/resources
 
       - name: Upload Trivy SARIF to GitHub code scanning
         if: >-
