@@ -1,0 +1,77 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: aida-migrate
+  labels:
+    app.kubernetes.io/name: aida-migrate
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/component: migrate
+    app.kubernetes.io/part-of: ai-devsecops
+    app.kubernetes.io/managed-by: kustomize
+    security.aida.io/owner: platform-security
+    security.aida.io/data-classification: confidential
+  annotations:
+    # Argo applies the in-cluster data stores in wave -2 and runs this Job in
+    # wave -1, so the schema is current before the API and worker start in
+    # wave 0. Force and Replace let Argo recreate the completed immutable Job
+    # when the pinned image changes. No TTL: the completed Job stays as the
+    # record that the schema was migrated.
+    argocd.argoproj.io/sync-wave: "-1"
+    argocd.argoproj.io/sync-options: Force=true,Replace=true
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aida-migrate
+        app.kubernetes.io/instance: aida
+        app.kubernetes.io/component: migrate
+        app.kubernetes.io/part-of: ai-devsecops
+        app.kubernetes.io/managed-by: kustomize
+        security.aida.io/owner: platform-security
+        security.aida.io/data-classification: confidential
+    spec:
+      restartPolicy: Never
+      serviceAccountName: aida-service
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: ghcr.io/jesser0103/ai-devsecops:main
+          imagePullPolicy: IfNotPresent
+          command: ["security-admin"]
+          args: ["migrate"]
+          # The runtime ConfigMap is applied in wave 0, after this Job, so it
+          # reads only the out-of-band service Secret. It needs the database
+          # URL and JWT configuration, not the runtime ConfigMap.
+          envFrom:
+            - secretRef:
+                name: aida-service-secrets
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

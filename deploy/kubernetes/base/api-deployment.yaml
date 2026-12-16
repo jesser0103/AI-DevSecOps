@@ -1,0 +1,119 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aida-api
+  labels:
+    app.kubernetes.io/name: aida-api
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/version: "1.0.0"
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: ai-devsecops
+    app.kubernetes.io/managed-by: kustomize
+    security.aida.io/owner: platform-security
+    security.aida.io/data-classification: confidential
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aida-api
+      app.kubernetes.io/instance: aida
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aida-api
+        app.kubernetes.io/instance: aida
+        app.kubernetes.io/version: "1.0.0"
+        app.kubernetes.io/component: api
+        app.kubernetes.io/part-of: ai-devsecops
+        app.kubernetes.io/managed-by: kustomize
+        security.aida.io/owner: platform-security
+        security.aida.io/data-classification: confidential
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: aida-service
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: ghcr.io/jesser0103/ai-devsecops:main
+          imagePullPolicy: IfNotPresent
+          command: ["security-service"]
+          args: ["--host", "0.0.0.0", "--port", "8080"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: aida-service-config
+            - secretRef:
+                name: aida-service-secrets
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: checkouts
+              mountPath: /data/checkouts
+            - name: workspaces
+              mountPath: /data/workspaces
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: checkouts
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: workspaces
+          emptyDir:
+            sizeLimit: 256Mi

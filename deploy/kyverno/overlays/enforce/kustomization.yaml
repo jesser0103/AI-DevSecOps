@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Production enforcement. Install only after the audit overlay has been
+# reviewed and the staging acceptance checks have passed.
+resources:
+  - ../../base
+
+nameSuffix: -enforce
+
+patches:
+  - target:
+      group: policies.kyverno.io
+      version: v1
+    patch: |-
+      - op: replace
+        path: /spec/matchConditions/0/expression
+        value: object.metadata.namespace == 'ai-devsecops-prod'
+      - op: replace
+        path: /spec/validationActions
+        value:
+          - Deny
+      # Fail closed in production: if Kyverno cannot evaluate an image, the
+      # workload is rejected rather than admitted unchecked.
+      - op: replace
+        path: /spec/failurePolicy
+        value: Fail

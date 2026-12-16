@@ -1,0 +1,28 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aida-postgres-ingress
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+  labels:
+    app.kubernetes.io/name: aida-postgres
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: ai-devsecops-data
+    app.kubernetes.io/managed-by: kustomize
+    security.aida.io/owner: platform-security
+    security.aida.io/data-classification: confidential
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aida-postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: ai-devsecops
+      ports:
+        - protocol: TCP
+          port: 5432

@@ -229,8 +229,60 @@ jobs:
         if: always()
         run: docker compose down -v --remove-orphans
 
+  manifests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install manifest validator dependency
+        run: python -m pip install pyyaml==6.0.4
+
+      - name: Install pinned manifest tools
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl --fail --silent --show-error --location \
+            --output /tmp/kustomize.tar.gz \
+            "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.8.3/kustomize_v5.8.3_linux_amd64.tar.gz"
+          tar --extract --gzip --file /tmp/kustomize.tar.gz --directory "$RUNNER_TEMP/bin"
+          curl --fail --silent --show-error --location \
+            --output /tmp/kubeconform.tar.gz \
+            "https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz"
+          tar --extract --gzip --file /tmp/kubeconform.tar.gz --directory "$RUNNER_TEMP/bin"
+          curl --fail --silent --show-error --location \
+            --output /tmp/kyverno.tar.gz \
+            "https://github.com/kyverno/kyverno/releases/download/v1.20.0/kyverno-cli_v1.20.0_linux_x86_64.tar.gz"
+          tar --extract --gzip --file /tmp/kyverno.tar.gz --directory "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/kustomize" version
+          "$RUNNER_TEMP/bin/kubeconform" -v
+          "$RUNNER_TEMP/bin/kyverno" version
+
+      - name: Validate the deployment security contract
+        run: python scripts/validate_manifests.py
+
+      - name: Validate Kubernetes resource schemas
+        run: |
+          set -euo pipefail
+          for environment in dev staging production; do
+            kustomize build "deploy/kubernetes/overlays/$environment" \
+              > "/tmp/aida-$environment.yaml"
+            kubeconform -strict -summary -kubernetes-version 1.31.0 \
+              "/tmp/aida-$environment.yaml"
+          done
+
+      - name: Test Kyverno audit and enforce policies
+        timeout-minutes: 15
+        run: kyverno test deploy/kyverno/tests --require-tests
+
   publish-image:
-    needs: [quality, service, custom-scan, supply-chain, container]
+    needs: [quality, service, custom-scan, supply-chain, container, manifests]
     # Feature branches and pull requests use the container job only. A manual
     # dispatch may republish main, but it cannot publish from a feature branch.
     if: >-
@@ -448,6 +500,8 @@ jobs:
           format: sarif
           output: trivy-results.sarif
           exit-code: "0"
+          # Intentional negative fixtures for the Kyverno admission tests.
+          skip-dirs: deploy/kyverno/tests/resources
 
       - name: Enforce HIGH and CRITICAL findings
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
@@ -460,6 +514,8 @@ jobs:
           format: table
           exit-code: "1"
           skip-setup-trivy: "true"
+          # Intentional negative fixtures for the Kyverno admission tests.
+          skip-dirs: deploy/kyverno/tests/resources
 
       - name: Upload Trivy SARIF to GitHub code scanning
         if: >-
@@ -499,7 +555,7 @@ jobs:
           uv run --locked pip-audit --requirement requirements-audit.txt
 
   build:
-    needs: [quality, service, custom-scan, supply-chain]
+    needs: [quality, service, custom-scan, supply-chain, manifests]
     runs-on: ubuntu-latest
     permissions:
       contents: read

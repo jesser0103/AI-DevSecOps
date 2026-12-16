@@ -1,0 +1,32 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aida-api
+  labels:
+    app.kubernetes.io/name: aida-api
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: ai-devsecops
+    app.kubernetes.io/managed-by: kustomize
+    security.aida.io/owner: platform-security
+    security.aida.io/data-classification: confidential
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 32m
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - aida-staging.example.com
+      secretName: aida-staging-tls
+  rules:
+    - host: aida-staging.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: aida-api
+                port:
+                  number: 80

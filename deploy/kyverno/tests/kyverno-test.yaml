@@ -1,0 +1,119 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: aida-policy-tests
+policies:
+  - ../base/image-provenance.yaml
+  - ../base/image-reference.yaml
+  - ../base/pod-security.yaml
+  - ../base/workload-baseline.yaml
+resources:
+  - resources/good.yaml
+  - resources/wrong-identity.yaml
+  - resources/unsigned.yaml
+  - resources/mutable-tag.yaml
+  - resources/privileged.yaml
+  - resources/privileged-init.yaml
+  - resources/migrate.yaml
+results:
+  - policy: aida-image-provenance
+    rule: aida-image-provenance
+    isImageValidatingPolicy: true
+    kind: Pod
+    resources:
+      - aida-good
+    result: pass
+  - policy: aida-image-provenance
+    rule: aida-image-provenance
+    isImageValidatingPolicy: true
+    kind: Pod
+    resources:
+      - aida-wrong-identity
+    result: fail
+  - policy: aida-image-provenance
+    rule: aida-image-provenance
+    isImageValidatingPolicy: true
+    kind: Pod
+    resources:
+      - aida-unsigned
+    result: fail
+  - policy: aida-image-provenance
+    rule: aida-image-provenance
+    isImageValidatingPolicy: true
+    kind: Pod
+    resources:
+      - aida-mutable-tag
+    result: fail
+  - policy: aida-image-provenance
+    rule: aida-image-provenance
+    isImageValidatingPolicy: true
+    kind: Pod
+    resources:
+      - aida-privileged-init
+    result: pass
+  - policy: aida-image-reference
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-good
+    result: pass
+  - policy: aida-image-reference
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-mutable-tag
+    result: fail
+  - policy: aida-image-reference
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-unsigned
+    result: fail
+  - policy: aida-image-reference
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-privileged-init
+    result: pass
+  - policy: aida-pod-security
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-good
+    result: pass
+  - policy: aida-pod-security
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-privileged
+    result: fail
+  - policy: aida-pod-security
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-privileged-init
+    result: fail
+  - policy: aida-workload-baseline
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-good
+    result: pass
+  - policy: aida-workload-baseline
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-privileged
+    result: fail
+  - policy: aida-workload-baseline
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-migrate
+    result: pass
+  - policy: aida-workload-baseline
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-privileged-init
+    result: pass

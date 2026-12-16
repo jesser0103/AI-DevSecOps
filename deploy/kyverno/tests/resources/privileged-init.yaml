@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: aida-privileged-init
+  namespace: ai-devsecops-staging
+  labels:
+    app.kubernetes.io/name: aida-api
+    app.kubernetes.io/part-of: ai-devsecops
+    app.kubernetes.io/component: api
+    security.aida.io/owner: platform-security
+    security.aida.io/data-classification: confidential
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  initContainers:
+    - name: unsafe-init
+      image: ghcr.io/jesser0103/ai-devsecops@sha256:ec7af68ba15f35e00f45437b3137e480596fcb28fbb3695d7d013f5aa9f877d1
+      command: ["/bin/sh", "-c", "true"]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 100m
+          memory: 64Mi
+      securityContext:
+        allowPrivilegeEscalation: true
+        privileged: true
+  containers:
+    - name: api
+      image: ghcr.io/jesser0103/ai-devsecops@sha256:ec7af68ba15f35e00f45437b3137e480596fcb28fbb3695d7d013f5aa9f877d1
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: "1"
+          memory: 512Mi
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+        timeoutSeconds: 3
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8080
+        timeoutSeconds: 3
+      securityContext:
+        allowPrivilegeEscalation: false
+        privileged: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL

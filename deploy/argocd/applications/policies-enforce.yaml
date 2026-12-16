@@ -1,0 +1,21 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: aida-policies-enforce
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: ai-devsecops
+  source:
+    repoURL: https://github.com/jesser0103/AI-DevSecOps.git
+    targetRevision: main
+    path: deploy/kyverno/overlays/enforce
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kyverno
+  # Manual promotion only. Sync after the audit reports are reviewed and the
+  # staging acceptance test has passed.
+  syncPolicy:
+    syncOptions:
+      - PruneLast=true

@@ -1,0 +1,33 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aida-api
+  labels:
+    app.kubernetes.io/name: aida-api
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/part-of: ai-devsecops
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  minAvailable: 2
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aida-api
+      app.kubernetes.io/instance: aida
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aida-worker
+  labels:
+    app.kubernetes.io/name: aida-worker
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/part-of: ai-devsecops
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aida-worker
+      app.kubernetes.io/instance: aida
