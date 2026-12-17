@@ -211,7 +211,11 @@ five-layer scanner or the Phase 3 receipts:
   remain workflow artifacts. The filtered uploads landed on `main` in run
   [`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828),
   reducing open code-scanning alerts from 544 to 86 container-image alerts;
-  remaining alerts are triaged separately from the deployment controls.
+  all remaining alerts were in `trivy-service-image`. The runtime image now
+  applies Debian security upgrades so fixable OS-package alerts close on the
+  next signed `main` build; unfixed upstream alerts are dismissed with
+  package/CVE and compensating-control comments per the triage rules in
+  [`phase5-kubernetes.md`](phase5-kubernetes.md).
 
 Live validation of the new ExternalSecret sync, backup Job execution, ingress
 annotations, and PolicyReport forwarding against a disposable cluster remains
