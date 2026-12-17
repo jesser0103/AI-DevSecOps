@@ -56,11 +56,12 @@ spec:
           has(c.resources.limits.memory))
       message: Every container must define CPU and memory requests and limits.
     - expression: >-
+        object.kind in ['Job', 'CronJob'] ||
         (has(object.metadata.labels) &&
           'app.kubernetes.io/component' in object.metadata.labels &&
           object.metadata.labels['app.kubernetes.io/component'] == 'migrate') ||
         (has(object.metadata.ownerReferences) &&
-          object.metadata.ownerReferences.exists(r, r.kind == 'Job')) ||
+          object.metadata.ownerReferences.exists(r, r.kind in ['Job', 'CronJob'])) ||
         object.spec.containers.all(c,
           has(c.livenessProbe) &&
           has(c.readinessProbe))

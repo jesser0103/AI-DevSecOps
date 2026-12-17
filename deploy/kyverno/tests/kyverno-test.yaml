@@ -16,6 +16,10 @@ resources:
   - resources/privileged-init.yaml
   - resources/unlabeled.yaml
   - resources/unlabeled-good.yaml
+  - resources/backup-cronjob.yaml
+  - resources/bucket-job.yaml
+  - resources/job-pod.yaml
+  - resources/missing-probes.yaml
   - resources/migrate.yaml
 results:
   - policy: aida-image-provenance
@@ -168,4 +172,28 @@ results:
     kind: Pod
     resources:
       - aida-unlabeled-good
+    result: fail
+  - policy: aida-workload-baseline
+    rule: validation
+    kind: CronJob
+    resources:
+      - aida-backup-cronjob
+    result: pass
+  - policy: aida-workload-baseline
+    rule: validation
+    kind: Job
+    resources:
+      - aida-bucket-job
+    result: pass
+  - policy: aida-workload-baseline
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-job-pod
+    result: pass
+  - policy: aida-workload-baseline
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-missing-probes
     result: fail
