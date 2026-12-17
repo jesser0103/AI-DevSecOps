@@ -33,9 +33,6 @@ spec:
           - UPDATE
         resources:
           - pods
-    objectSelector:
-      matchLabels:
-        app.kubernetes.io/part-of: ai-devsecops
   matchConditions:
     - name: aida-environment
       expression: >-

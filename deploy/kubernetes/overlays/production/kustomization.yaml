@@ -9,6 +9,9 @@ resources:
   - ingress.yaml
   - pdb.yaml
 
+components:
+  - ../../components/external-secrets
+
 images:
   - name: ghcr.io/jesser0103/ai-devsecops
     newName: ghcr.io/jesser0103/ai-devsecops

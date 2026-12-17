@@ -124,6 +124,18 @@
           <div class="label">Model drift</div>
           <div class="value {{ 'danger' if data.model_drift else 'ok' }}">{{ 'detected' if data.model_drift else 'stable' }}</div>
         </div>
+        <div class="card">
+          <div class="label">Policy reports</div>
+          <div class="value">{{ data.policy_reports.total_reports }}</div>
+        </div>
+        <div class="card">
+          <div class="label">Failing policy reports</div>
+          <div class="value {{ 'danger' if data.policy_reports.failing_reports else 'ok' }}">{{ data.policy_reports.failing_reports }}</div>
+        </div>
+        <div class="card">
+          <div class="label">Policy check errors</div>
+          <div class="value {{ 'danger' if data.policy_reports.errored_checks else 'ok' }}">{{ data.policy_reports.errored_checks }}</div>
+        </div>
       </div>
 
       <section>
@@ -203,6 +215,68 @@
             </tr>
             {% else %}
             <tr><td colspan="7" class="empty">No unsuppressed HIGH/CRITICAL findings.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Kyverno policy reports</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Namespace</th>
+              <th>Reports</th>
+              <th>Failing reports</th>
+              <th>Failed checks</th>
+              <th>Warned checks</th>
+              <th>Errored checks</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for report_ns in data.policy_reports.namespaces %}
+            <tr>
+              <td class="mono">{{ report_ns.namespace or "cluster" }}</td>
+              <td>{{ report_ns.reports }}</td>
+              <td>{{ report_ns.failing_reports }}</td>
+              <td>{{ report_ns.failed_checks }}</td>
+              <td>{{ report_ns.warned_checks }}</td>
+              <td>{{ report_ns.errored_checks }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="6" class="empty">No forwarded Kyverno policy reports yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Open policy violations</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Result</th>
+              <th>Namespace</th>
+              <th>Report</th>
+              <th>Policy</th>
+              <th>Rule</th>
+              <th>Scope</th>
+              <th>Message</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for violation in data.policy_reports.violations %}
+            <tr>
+              <td><span class="pill {{ 'block' if violation.result == 'error' else 'review' }}">{{ violation.result }}</span></td>
+              <td class="mono">{{ violation.namespace or "cluster" }}</td>
+              <td>{{ violation.report }}</td>
+              <td class="mono">{{ violation.policy }}</td>
+              <td class="mono">{{ violation.rule }}</td>
+              <td class="mono">{{ violation.scope_kind or "resource" }}{% if violation.scope_name %}/{{ violation.scope_name }}{% endif %}</td>
+              <td>{{ violation.message }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="7" class="empty">No forwarded policy violations.</td></tr>
             {% endfor %}
           </tbody>
         </table>

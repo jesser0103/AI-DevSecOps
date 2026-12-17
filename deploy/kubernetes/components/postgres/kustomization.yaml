@@ -5,3 +5,5 @@ resources:
   - postgres-service.yaml
   - postgres-statefulset.yaml
   - postgres-networkpolicy.yaml
+  - postgres-backup-pvc.yaml
+  - postgres-backup-cronjob.yaml

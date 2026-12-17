@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -12,6 +13,182 @@ from ..service.llm import normalize_digest
 from ..service.rbac import Role
 
 _SUPPORTED_REMEDIATION = Literal["open", "in_progress", "fixed", "accepted"]
+_POLICY_REPORT_API_VERSION = r"^wgpolicyk8s\.io/[a-z0-9]+$"
+_DNS_SUBDOMAIN = r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$"
+_DNS_LABEL = r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$"
+_POLICY_NAME = r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+_POLICY_RULE_NAME = r"^(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,127})?$"
+_POLICY_SEVERITY = r"^[A-Za-z0-9_-]{1,32}$"
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _clean_optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = " ".join(_CONTROL_CHARS.sub(" ", value).split())
+    return cleaned or None
+
+
+class PolicyReportResultInput(BaseModel):
+    """One Kyverno policy result after sanitization by the forwarder."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    policy: str = Field(min_length=1, max_length=128, pattern=_POLICY_NAME)
+    rule: str = Field(default="", max_length=128, pattern=_POLICY_RULE_NAME)
+    result: Literal["pass", "fail", "warn", "error", "skip"]
+    severity: str | None = Field(default=None, max_length=32, pattern=_POLICY_SEVERITY)
+    message: str = Field(default="", max_length=2000)
+
+    @field_validator("policy", "rule", "severity", "message", mode="before")
+    @classmethod
+    def _sanitize_text(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            return value
+        return " ".join(_CONTROL_CHARS.sub(" ", value).split())
+
+    @field_validator("severity")
+    @classmethod
+    def _empty_severity_is_none(cls, value: str | None) -> str | None:
+        return value or None
+
+
+class PolicyReportScopeInput(BaseModel):
+    """Kubernetes resource reference for a policy report."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    api_version: str | None = Field(default=None, max_length=120)
+    kind: str | None = Field(default=None, max_length=120)
+    name: str | None = Field(default=None, max_length=253)
+    namespace: str | None = Field(default=None, max_length=64)
+
+    @field_validator("api_version", "kind", "name", "namespace", mode="before")
+    @classmethod
+    def _sanitize_scope_text(cls, value: Any) -> Any:
+        if value is None or not isinstance(value, str):
+            return value
+        return _clean_optional_text(value)
+
+
+class PolicyReportInput(BaseModel):
+    """Normalized PolicyReport payload accepted from the forwarder."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    api_version: str = Field(min_length=1, max_length=120, pattern=_POLICY_REPORT_API_VERSION)
+    kind: Literal["PolicyReport", "ClusterPolicyReport"]
+    name: str = Field(min_length=1, max_length=253, pattern=_DNS_SUBDOMAIN)
+    namespace: str | None = Field(default=None, max_length=63, pattern=_DNS_LABEL)
+    scope: PolicyReportScopeInput | None = None
+    results: list[PolicyReportResultInput] = Field(default_factory=list, max_length=500)
+
+    @model_validator(mode="after")
+    def _namespace_matches_kind(self) -> PolicyReportInput:
+        if self.kind == "PolicyReport" and self.namespace is None:
+            raise ValueError("namespace is required for PolicyReport")
+        if self.kind == "ClusterPolicyReport" and self.namespace is not None:
+            raise ValueError("namespace must be null for ClusterPolicyReport")
+        return self
+
+
+class PolicyReportIngestRequest(BaseModel):
+    """A batch of forwarded policy reports."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reports: list[PolicyReportInput] = Field(min_length=1, max_length=100)
+
+
+class PolicyReportScopeResponse(BaseModel):
+    api_version: str | None = None
+    kind: str | None = None
+    name: str | None = None
+    namespace: str | None = None
+
+
+class PolicyReportCounts(BaseModel):
+    passed: int
+    failed: int
+    warned: int
+    errored: int
+    skipped: int
+    total: int
+
+
+class PolicyReportResultResponse(BaseModel):
+    policy: str
+    rule: str
+    result: str
+    severity: str | None = None
+    message: str
+
+
+class PolicyReportSummaryResponse(BaseModel):
+    id: uuid.UUID
+    api_version: str
+    kind: str
+    namespace: str | None
+    name: str
+    scope: PolicyReportScopeResponse
+    counts: PolicyReportCounts
+    report_digest: str
+    received_by: str
+    received_at: datetime
+    updated_at: datetime
+
+
+class PolicyReportResponse(PolicyReportSummaryResponse):
+    results: list[PolicyReportResultResponse]
+
+
+class PolicyReportIngestResult(BaseModel):
+    report: PolicyReportSummaryResponse
+    outcome: Literal["created", "updated", "unchanged"]
+
+
+class PolicyReportIngestResponse(BaseModel):
+    received: int
+    created: int
+    updated: int
+    unchanged: int
+    reports: list[PolicyReportIngestResult]
+
+
+class PolicyReportNamespaceSummary(BaseModel):
+    namespace: str | None
+    reports: int
+    failing_reports: int
+    failed_checks: int
+    warned_checks: int
+    errored_checks: int
+
+
+class PolicyReportViolation(BaseModel):
+    report: str
+    namespace: str | None
+    policy: str
+    rule: str
+    result: str
+    severity: str | None = None
+    message: str
+    scope_kind: str | None = None
+    scope_name: str | None = None
+    scope_namespace: str | None = None
+
+
+class PolicyReportDashboard(BaseModel):
+    total_reports: int
+    compliant_reports: int
+    failing_reports: int
+    error_reports: int
+    failed_checks: int
+    warned_checks: int
+    errored_checks: int
+    violations: list[PolicyReportViolation]
+    namespaces: list[PolicyReportNamespaceSummary]
 
 
 class Page[T](BaseModel):
@@ -276,6 +453,7 @@ class DashboardResponse(BaseModel):
     models: list[ModelUsage]
     model_drift: bool
     evidence: EvidenceSummary
+    policy_reports: PolicyReportDashboard
 
 
 class ErrorResponse(BaseModel):

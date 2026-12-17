@@ -250,6 +250,9 @@ attestation (or an explicit signature) bound to the workflow identity.
   strict creation rather than being interpreted as a pass.
 - The SQLite SOC ledger remains a local audit store. The signed receipt and its
   attestation are the portable evidence.
+- Container image evidence uses a separate image security receipt
+  (`security_py.receipts.image`) that binds the published digest, SBOM, and
+  provenance; see [`phase5-supply-chain.md`](phase5-supply-chain.md).
 
 ## Verify GitHub attestations
 

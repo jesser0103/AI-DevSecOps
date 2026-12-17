@@ -205,6 +205,54 @@ class Evidence(Base):
     )
 
 
+class PolicyReport(Base):
+    """Latest forwarded Kyverno PolicyReport or ClusterPolicyReport per tenant.
+
+    Report documents are untrusted admission evidence. The API validates and
+    sanitizes each report before storing canonical results and counts; signed
+    release receipts remain the portable historical evidence.
+    """
+
+    __tablename__ = "policy_reports"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "report_key", name="uq_policy_reports_tenant_key"),
+        Index("ix_policy_reports_tenant_kind", "tenant_id", "kind"),
+        Index("ix_policy_reports_tenant_namespace", "tenant_id", "namespace"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True
+    )
+    report_key: Mapped[str] = mapped_column(String(512))
+    api_version: Mapped[str] = mapped_column(String(120))
+    kind: Mapped[str] = mapped_column(String(32))
+    namespace: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    name: Mapped[str] = mapped_column(String(253))
+    scope_api_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    scope_kind: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    scope_name: Mapped[str | None] = mapped_column(String(253), nullable=True)
+    scope_namespace: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pass_count: Mapped[int] = mapped_column(Integer, default=0)
+    fail_count: Mapped[int] = mapped_column(Integer, default=0)
+    warn_count: Mapped[int] = mapped_column(Integer, default=0)
+    error_count: Mapped[int] = mapped_column(Integer, default=0)
+    skip_count: Mapped[int] = mapped_column(Integer, default=0)
+    result_count: Mapped[int] = mapped_column(Integer, default=0)
+    results: Mapped[list[dict[str, Any]]] = mapped_column(JSONValue, default=list)
+    report_digest: Mapped[str] = mapped_column(String(80))
+    received_by: Mapped[str] = mapped_column(String(200))
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
 class RevokedToken(Base):
     """A JWT identifier that must be rejected before its natural expiry."""
 
