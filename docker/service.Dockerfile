@@ -43,6 +43,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN groupadd --gid "${GID}" aida \
     && useradd --uid "${UID}" --gid aida --create-home --home-dir /home/aida aida \
     && apt-get update \
+    && apt-get upgrade --yes --no-install-recommends \
     && apt-get install --yes --no-install-recommends ca-certificates git openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /data/checkouts /data/artifacts /data/workspaces \

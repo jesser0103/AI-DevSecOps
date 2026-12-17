@@ -23,7 +23,9 @@ The image:
 - installs the locked `service` extra without build tools in the runtime layer;
 - runs as UID/GID `65532`; Compose additionally drops all capabilities, enables
   `no-new-privileges`, and makes the root filesystem read-only;
-- installs only `ca-certificates`, `git`, and `openssh-client` for queued clones;
+- applies available Debian security upgrades in the runtime layer, then
+  installs only `ca-certificates`, `git`, and `openssh-client` for queued
+  clones;
 - expects writable `/data/artifacts`, `/data/workspaces`, and `/data/checkouts`
   mounts when the root filesystem is read-only;
 - serves the API by default, while the worker uses the same image with

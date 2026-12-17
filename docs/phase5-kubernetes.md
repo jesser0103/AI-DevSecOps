@@ -467,6 +467,25 @@ HIGH/CRITICAL-only copy for GitHub code scanning uploads, while the complete
 `trivy-image.sarif`, `trivy-config.sarif`, and `trivy-results.sarif` files stay
 attached as workflow artifacts and are fed into receipts unchanged.
 
+Code-scanning alerts are triaged with these rules:
+
+- A HIGH/CRITICAL image alert with an available Debian fixed version is
+  remediated by rebuilding the signed `main` image; `docker/service.Dockerfile`
+  applies Debian security upgrades before installing clone tooling. Do not
+  dismiss fixable alerts.
+- An image alert with no fixed version is reviewed against package
+  reachability and the container compensating controls (non-root UID/GID,
+  read-only root filesystem, dropped capabilities, seccomp, restricted egress).
+  If it remains unfixed upstream, dismiss it as `won't fix` with a comment
+  naming the package and CVE, the triage date, the review trigger (base-image
+  refresh), and the controls relied on. The complete SARIF artifact remains
+  available for periodic review.
+- Alerts in the custom scanner, supply-chain, and configuration categories are
+  actionable and enforced by the `quality`, `supply-chain`, `custom-scan`, and
+  `container` jobs rather than dismissed.
+- Stale alerts from removed files or filtered-out severities are closed by the
+  next filtered upload from `main`; do not dismiss them manually.
+
 ## Operational notes
 
 - NetworkPolicy allows DNS, in-cluster PostgreSQL, the in-cluster object
