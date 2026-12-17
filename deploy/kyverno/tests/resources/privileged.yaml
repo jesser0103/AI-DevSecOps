@@ -12,7 +12,7 @@ metadata:
 spec:
   containers:
     - name: api
-      image: ghcr.io/jesser0103/ai-devsecops@sha256:f3c09ab700285305aee95097787d3d5e84c302b6206618033539da591f693c44
+      image: ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31
       securityContext:
         privileged: true
         allowPrivilegeEscalation: true

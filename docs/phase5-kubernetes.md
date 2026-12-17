@@ -44,14 +44,15 @@ mirror provides a supported MinIO build.
 All overlays pin the same signed `main` image by digest:
 
 ```text
-ghcr.io/jesser0103/ai-devsecops@sha256:f3c09ab700285305aee95097787d3d5e84c302b6206618033539da591f693c44
+ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31
 ```
 
-That digest was published by the signed `main` workflow and verified with
-keyless Cosign for the main-branch identity. Do not replace it with a floating
-tag. After a new `main` image is published, update the `images[].digest` value
-in all three overlays in one pull request, then let Argo CD reconcile the
-change.
+That digest was published by the signed `main` workflow run
+[`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828)
+and verified with keyless Cosign for the main-branch identity. Do not replace
+it with a floating tag. After a new `main` image is published, update the
+`images[].digest` value in all three overlays in one pull request, then let
+Argo CD reconcile the change.
 
 The Kyverno image policy requires:
 
@@ -61,14 +62,16 @@ The Kyverno image policy requires:
 - a signed CycloneDX SBOM attestation;
 - a signed SLSA provenance attestation whose builder is a run in this
   repository;
+- a signed image security receipt
+  (`https://ai-devsecops.dev/attestations/security-receipt/v1`) with schema
+  `1.0`, decision `APPROVE`, an image reference matching the admitted digest,
+  the main release workflow builder identity, and CycloneDX evidence;
 - a `sha256` digest on the image reference.
 
-The publish workflow also creates, verifies, and Cosign-attests an image
-security receipt (`https://ai-devsecops.dev/attestations/security-receipt/v1`)
-as described in [`phase5-supply-chain.md`](phase5-supply-chain.md). The pinned
-digest above was published before the receipt attestation step was wired into
-CI, so Kyverno requires the receipt attestation only after the next `main`
-publication is pinned in the overlays and policy fixtures.
+The publish workflow creates, verifies, and Cosign-attests the image security
+receipt as described in [`phase5-supply-chain.md`](phase5-supply-chain.md). The
+pinned digest above is the first `main` image carrying that attestation, so the
+Kyverno receipt requirement is enforced for the deployed digest and fixtures.
 
 ## Prerequisites
 
@@ -445,9 +448,10 @@ The `manifests` job runs on every pull request and on `main`:
 2. `scripts/validate_manifests.py`, which enforces digest pinning, pod
    hardening, backup CronJob/PVC contracts, ingress TLS/HSTS/timeout bounds,
    network policies (including the metadata-address exclusion), namespace-only
-   Kyverno scoping with no `objectSelector`, keyless identity, attestation
-   requirements, production `ExternalSecret` wiring, no plaintext Secret
-   manifests, and manual production promotion;
+   Kyverno scoping with no `objectSelector`, keyless identity, SBOM/provenance/
+   image-receipt attestation requirements and receipt predicate checks,
+   production `ExternalSecret` wiring, no plaintext Secret manifests, and
+   manual production promotion;
 3. `kubeconform -strict` against Kubernetes 1.31 schemas for the workload
    overlays, with the External Secrets CRD schema pinned to a CRDs-catalog
    commit;

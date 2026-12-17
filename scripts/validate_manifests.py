@@ -822,6 +822,10 @@ def validate_kyverno(documents: list[Document], mode: str) -> None:
         "https://slsa.dev/provenance/v0.2" in attestations,
         f"{mode}: SLSA provenance attestation is required",
     )
+    require(
+        "https://ai-devsecops.dev/attestations/security-receipt/v1" in attestations,
+        f"{mode}: signed image security-receipt attestation is required",
+    )
     configurations = spec.get("validationConfigurations", {})
     require(
         configurations.get("verifyDigest") is True and configurations.get("mutateDigest") is False,
@@ -841,6 +845,23 @@ def validate_kyverno(documents: list[Document], mode: str) -> None:
         ],
         f"{mode}: keyless identity must be the main release workflow",
     )
+    validation_source = " ".join(
+        " ".join(str(item.get("expression", "")).split())
+        for item in spec.get("validations", [])
+        if isinstance(item, dict)
+    )
+    for fragment, description in (
+        ("attestations.securityReceipt", "security receipt signature verification"),
+        ("predicate.schema_version", "security receipt schema check"),
+        ("predicate.decision == 'APPROVE'", "security receipt APPROVE decision check"),
+        ("predicate.image.reference == image", "security receipt digest binding"),
+        ("predicate.builder.workflow_ref", "security receipt workflow binding"),
+        ("predicate.evidence.sbom_format", "security receipt CycloneDX evidence check"),
+    ):
+        require(
+            fragment in validation_source,
+            f"{mode}: image policy must include the {description}",
+        )
 
 
 def validate_argocd(documents: list[Document]) -> None:

@@ -387,14 +387,14 @@ details in [`docs/phase5-kubernetes.md`](docs/phase5-kubernetes.md). The image
 publish workflow is gated on all CI jobs and produces keyless Cosign
 signatures, a CycloneDX SBOM, BuildKit provenance, and a digest-backed image
 security receipt; Kyverno enforces the namespace-scoped digest, signature,
-attestation, pod-security, and workload-baseline rules in production after an
-audit period. Production uses External Secrets Operator with a managed
-`ClusterSecretStore`, external PostgreSQL and S3, provider-managed backups,
-HSTS/TLS ingress hardening, and restricted egress; development and staging ship
-an in-cluster PostgreSQL backup CronJob/PVC. Kyverno enforcement of the new
-image receipt attestation is staged for the next signed `main` digest pin, and
-production ingress hosts, egress CIDRs, and the `ClusterSecretStore` remain
-explicit operator prerequisites.
+SBOM, provenance, image-receipt, pod-security, and workload-baseline rules in
+production after an audit period. Production uses External Secrets Operator
+with a managed `ClusterSecretStore`, external PostgreSQL and S3,
+provider-managed backups, HSTS/TLS ingress hardening, and restricted egress;
+development and staging ship an in-cluster PostgreSQL backup CronJob/PVC. The
+pinned main image carries and is admitted against the signed image security
+receipt; production ingress hosts, egress CIDRs, and the
+`ClusterSecretStore` remain explicit operator prerequisites.
 
 ## Suggested Repository Layout
 

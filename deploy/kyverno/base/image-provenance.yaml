@@ -59,6 +59,9 @@ spec:
     - name: provenance
       intoto:
         type: https://slsa.dev/provenance/v0.2
+    - name: securityReceipt
+      intoto:
+        type: https://ai-devsecops.dev/attestations/security-receipt/v1
   validations:
     - expression: >-
         images.containers.map(image,
@@ -88,3 +91,21 @@ spec:
       message: >-
         The service image must have a signed BuildKit provenance attestation
         created by a GitHub Actions run in this repository.
+    - expression: >-
+        images.containers.map(image,
+          verifyAttestationSignatures(image, attestations.securityReceipt,
+            [attestors.github])).all(e, e > 0) &&
+        images.containers.map(image,
+          extractPayload(image, attestations.securityReceipt).predicate.schema_version ==
+            '1.0' &&
+          extractPayload(image, attestations.securityReceipt).predicate.decision ==
+            'APPROVE' &&
+          extractPayload(image, attestations.securityReceipt).predicate.image.reference ==
+            image &&
+          extractPayload(image, attestations.securityReceipt).predicate.builder.workflow_ref ==
+            'https://github.com/jesser0103/AI-DevSecOps/.github/workflows/ci.yml@refs/heads/main' &&
+          extractPayload(image, attestations.securityReceipt).predicate.evidence.sbom_format ==
+            'CycloneDX').all(e, e)
+      message: >-
+        The service image must have a signed APPROVE security receipt for this
+        digest from the main release workflow with a CycloneDX SBOM.
