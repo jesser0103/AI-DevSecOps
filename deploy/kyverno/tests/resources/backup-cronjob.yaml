@@ -1,0 +1,46 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: aida-backup-cronjob
+  namespace: ai-devsecops-staging
+  labels:
+    app.kubernetes.io/name: aida-postgres-backup
+    app.kubernetes.io/part-of: ai-devsecops
+    app.kubernetes.io/component: backup
+    security.aida.io/owner: platform-security
+    security.aida.io/data-classification: confidential
+spec:
+  schedule: "17 2 * * *"
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: aida-postgres-backup
+            app.kubernetes.io/part-of: ai-devsecops
+            app.kubernetes.io/component: backup
+            security.aida.io/owner: platform-security
+            security.aida.io/data-classification: confidential
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL

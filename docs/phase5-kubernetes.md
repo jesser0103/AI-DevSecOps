@@ -19,7 +19,7 @@ and verification commands are in
 | Managed secrets | `deploy/kubernetes/components/external-secrets` | Production `ExternalSecret` wired to the cluster's managed `ClusterSecretStore` |
 | Argo CD | `deploy/argocd` | AppProject and Applications with automated non-production sync |
 | Kyverno | `deploy/kyverno` | CEL policies for image provenance, digest pinning, pod security, and workload baseline; audit and enforce overlays |
-| Policy tests | `deploy/kyverno/tests` | Compliant, unsigned, wrong-identity, mutable-tag, privileged, privileged-init, migration, and unlabeled fixtures (24 expectations) |
+| Policy tests | `deploy/kyverno/tests` | Compliant, unsigned, wrong-identity, mutable-tag, privileged, privileged-init, migration, Job/CronJob, missing-probe, and unlabeled fixtures (28 expectations) |
 | PolicyReports | `scripts/forward_policy_reports.py` | Sanitized forwarding of Kyverno PolicyReports into the tenant-scoped dashboard API |
 | CI validation | `.github/workflows/ci.yml` `manifests` job | Kustomize build, structural policy checks, kubeconform, and Kyverno tests |
 | Code scanning | `scripts/filter_sarif.py` | Uploads HIGH/CRITICAL Trivy results to code scanning while keeping full SARIF artifacts |
@@ -357,8 +357,13 @@ fixture omits the restricted security settings and requests `SYS_ADMIN`.
 `unlabeled.yaml` fixture omits the ownership and part-of labels and is still
 evaluated and failed by the namespace-scoped policies; `unlabeled-good.yaml`
 uses the approved digest and passes image provenance, image reference, and pod
-security, and fails only the workload-baseline label requirement. The Kyverno
-CLI test suite has 24 expected results across these fixtures and both modes.
+security, and fails only the workload-baseline label requirement. The
+`backup-cronjob.yaml`, `bucket-job.yaml`, and `job-pod.yaml` fixtures omit probes
+because Job and CronJob workloads are exempt from the long-running-service
+probe rule; `missing-probes.yaml` confirms a standalone long-running Pod without
+probes still fails that rule. These four batch and probe fixtures are exercised
+by the Kyverno CLI test suite rather than applied to the cluster. The suite has
+28 expected results across these fixtures and both modes.
 
 After the reports are reviewed and the staging acceptance check has passed,
 promote the same rules to production:

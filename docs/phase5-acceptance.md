@@ -189,7 +189,11 @@ five-layer scanner or the Phase 3 receipts:
 - **Kyverno scoping**: the four policies no longer use an `objectSelector`
   label match. They match the service namespaces with one CEL
   `matchConditions` entry. The `unlabeled` and `unlabeled-good` fixtures are
-  included in the 24 CLI expectations.
+  included in the CLI expectations. The workload-baseline probe rule exempts Job
+  and CronJob controllers and their owned pods, covered by the `backup-cronjob`,
+  `bucket-job`, and `job-pod` fixtures, while `missing-probes` verifies a
+  standalone long-running Pod without probes still fails for 28 total
+  expectations.
 - **PolicyReport forwarding**: the service stores normalized Kyverno reports in
   PostgreSQL through the `c3d9f0a1b2e4` migration, exposes tenant-scoped ingest,
   list, and detail endpoints with `policy_report:read`/`policy_report:write`,
