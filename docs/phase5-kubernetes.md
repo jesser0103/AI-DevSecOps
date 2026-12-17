@@ -44,12 +44,13 @@ mirror provides a supported MinIO build.
 All overlays pin the same signed `main` image by digest:
 
 ```text
-ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31
+ghcr.io/jesser0103/ai-devsecops@sha256:cbc91551b9ebca7e28db48cf4553cc5e9625ecd3f7cef5c9a13a941c6df4d0a3
 ```
 
 That digest was published by the signed `main` workflow run
-[`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828)
-and verified with keyless Cosign for the main-branch identity. Do not replace
+[`50072956930`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50072956930)
+at commit `080f41c04ec7cc427665854e77aa5ed7818ef7f4` and verified with keyless
+Cosign for the main-branch identity. Do not replace
 it with a floating tag. After a new `main` image is published, update the
 `images[].digest` value in all three overlays in one pull request, then let
 Argo CD reconcile the change.
@@ -70,8 +71,9 @@ The Kyverno image policy requires:
 
 The publish workflow creates, verifies, and Cosign-attests the image security
 receipt as described in [`phase5-supply-chain.md`](phase5-supply-chain.md). The
-pinned digest above is the first `main` image carrying that attestation, so the
-Kyverno receipt requirement is enforced for the deployed digest and fixtures.
+pinned digest above carries the signed security receipt, CycloneDX SBOM, and
+BuildKit provenance attestations, so the Kyverno receipt requirement is enforced
+for the deployed digest and fixtures.
 
 ## Prerequisites
 

@@ -20,13 +20,18 @@ manifests. It complements the reproducible checks in
 The signed `main` image used for the original disposable-cluster acceptance
 run is
 `ghcr.io/jesser0103/ai-devsecops@sha256:ec7af68ba15f35e00f45437b3137e480596fcb28fbb3695d7d013f5aa9f877d1`.
-The pinned `main` image
-`ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31`
+The currently pinned `main` image
+`ghcr.io/jesser0103/ai-devsecops@sha256:cbc91551b9ebca7e28db48cf4553cc5e9625ecd3f7cef5c9a13a941c6df4d0a3`
 was published by `main` CI run
+[`50072956930`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50072956930)
+and is pinned in the three overlays and positive fixtures. It carries the
+signed image security receipt, CycloneDX SBOM, and BuildKit provenance
+attestations and is covered by the updated Kyverno tests and manifest
+validator. The previous pin
+`sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31`
+was published by run
 [`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828)
-and is pinned in the overlays and fixtures. It carries the signed image
-security receipt attestation and is covered by the updated Kyverno tests and
-manifest validator. Its predecessor main pin
+and used for the 2026-12-17 live acceptance run; its predecessor main pin
 `sha256:f3c09ab700285305aee95097787d3d5e84c302b6206618033539da591f693c44`
 passed the same live Kyverno policy tests and production admission checks.
 Registry access was restored before the production admission checks, so `good`
@@ -161,16 +166,23 @@ performed a live repository sync; see
 ## Pinned main image
 
 - The merged `main` image
-  `ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31`
-  is pinned in the three overlays and the positive fixtures.
+  `ghcr.io/jesser0103/ai-devsecops@sha256:cbc91551b9ebca7e28db48cf4553cc5e9625ecd3f7cef5c9a13a941c6df4d0a3`
+  at commit `080f41c04ec7cc427665854e77aa5ed7818ef7f4` is pinned in the three
+  overlays and the positive fixtures.
 - The image was published by CI run
-  [`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828),
+  [`50072956930`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50072956930),
   which signed the digest and attested the CycloneDX SBOM, BuildKit
   provenance, and image security receipt, then verified all four records.
+  Keyless Cosign verification with the `main` workflow identity passed for the
+  image signature and all three attestations; the receipt records schema `1.0`,
+  decision `APPROVE`, the digest-bound image reference, workflow builder
+  `https://github.com/jesser0103/AI-DevSecOps/.github/workflows/ci.yml@refs/heads/main`,
+  run ID `50072956930`, and CycloneDX evidence.
 - In the initial disposable-cluster run, Argo CD controllers were not installed,
   so the wave ordering was replayed directly with `kubectl`. The 2026-12-17 run
   installed Argo CD v2.13.0 and completed a live sync of `aida-staging` from
-  `main` at `28c6d7ec23387633c91c320e469cb7633b7b8db7` with this digest pinned.
+  `main` at `28c6d7ec23387633c91c320e469cb7633b7b8db7` with the previous pin
+  `sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31`.
 
 ## Audit follow-up hardening (static and CI evidence)
 
@@ -182,7 +194,7 @@ five-layer scanner or the Phase 3 receipts:
   SBOM digest, provenance digest, and `APPROVE` decision. The publish job
   creates and verifies it before Cosign attests it. Main CI run
   [`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828)
-  published the receipt-bearing digest now pinned above, and Kyverno's
+  first published the receipt-bearing digest, and Kyverno's
   `image-provenance` policy verifies and enforces the receipt schema, decision,
   digest binding, workflow builder, and CycloneDX evidence alongside the SBOM
   and provenance attestations.

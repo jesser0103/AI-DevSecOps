@@ -16,7 +16,7 @@ spec:
       type: RuntimeDefault
   initContainers:
     - name: unsafe-init
-      image: ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31
+      image: ghcr.io/jesser0103/ai-devsecops@sha256:cbc91551b9ebca7e28db48cf4553cc5e9625ecd3f7cef5c9a13a941c6df4d0a3
       command: ["/bin/sh", "-c", "true"]
       resources:
         requests:
@@ -30,7 +30,7 @@ spec:
         privileged: true
   containers:
     - name: api
-      image: ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31
+      image: ghcr.io/jesser0103/ai-devsecops@sha256:cbc91551b9ebca7e28db48cf4553cc5e9625ecd3f7cef5c9a13a941c6df4d0a3
       resources:
         requests:
           cpu: 100m
