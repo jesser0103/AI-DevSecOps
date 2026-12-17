@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Filter a SARIF report to high-signal findings for GitHub code scanning.
 
 Trivy emits every severity, including transitive dependency lows and noisy

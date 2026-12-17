@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Forward Kyverno PolicyReports to the tenant-scoped security service API.
 
 The script uses only the Python standard library so it can run from a laptop,
