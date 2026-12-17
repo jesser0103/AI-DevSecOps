@@ -18,11 +18,11 @@ manifests. It complements the reproducible checks in
 The signed `main` image used for the original disposable-cluster acceptance
 run is
 `ghcr.io/jesser0103/ai-devsecops@sha256:ec7af68ba15f35e00f45437b3137e480596fcb28fbb3695d7d013f5aa9f877d1`.
-The current merged `main` image
+The pinned `main` image
 `ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31`
 was published by `main` CI run
 [`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828)
-and is now pinned in the overlays and fixtures. It carries the signed image
+and is pinned in the overlays and fixtures. It carries the signed image
 security receipt attestation and is covered by the updated Kyverno tests and
 manifest validator. Its predecessor main pin
 `sha256:f3c09ab700285305aee95097787d3d5e84c302b6206618033539da591f693c44`
@@ -215,7 +215,11 @@ five-layer scanner or the Phase 3 receipts:
   applies Debian security upgrades so fixable OS-package alerts close on the
   next signed `main` build; unfixed upstream alerts are dismissed with
   package/CVE and compensating-control comments per the triage rules in
-  [`phase5-kubernetes.md`](phase5-kubernetes.md).
+  [`phase5-kubernetes.md`](phase5-kubernetes.md). After the refreshed signed
+  `main` image from run
+  [`50048620824`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50048620824)
+  and the triage pass, GitHub code scanning reports 0 open alerts (506
+  fixed/closed and 75 dismissed as unfixed upstream, as of 2026-12-17).
 
 Live validation of the new ExternalSecret sync, backup Job execution, ingress
 annotations, and PolicyReport forwarding against a disposable cluster remains
