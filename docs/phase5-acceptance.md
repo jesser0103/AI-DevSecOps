@@ -13,7 +13,9 @@ manifests. It complements the reproducible checks in
 | Kustomize | v5.8.3 |
 | Kubeconform | v0.8.0 |
 | Kyverno | v1.20.0 |
-| Argo CD CRDs | v2.13.0 |
+| Argo CD | v2.13.0 (chart 7.7.0) |
+| External Secrets Operator | v2.15.0 (chart 2.15.0) |
+| ingress-nginx | controller v1.15.1 |
 
 The signed `main` image used for the original disposable-cluster acceptance
 run is
@@ -147,12 +149,14 @@ Results:
 
 ## GitOps objects
 
-The Argo CD v2.13.0 CRDs accepted the `ai-devsecops` AppProject and the five
-Applications (`aida-dev`, `aida-staging`, `aida-production`,
-`aida-policies-audit`, and `aida-policies-enforce`). Argo CD controllers were
-not installed in the disposable cluster because it had no GitHub access, so a
-live repository sync was not performed. The wave ordering above was replayed
-with `kubectl` in the same order and proved the dependency chain.
+In the initial disposable-cluster run, the Argo CD v2.13.0 CRDs accepted the
+`ai-devsecops` AppProject and the five Applications (`aida-dev`, `aida-staging`,
+`aida-production`, `aida-policies-audit`, and `aida-policies-enforce`). Argo CD
+controllers were not installed in that cluster because it had no GitHub access,
+so the wave ordering above was replayed with `kubectl` in the same order and
+proved the dependency chain. A later run with Argo CD controllers installed
+performed a live repository sync; see
+[Live disposable-cluster acceptance run](#live-disposable-cluster-acceptance-run-2026-12-17).
 
 ## Pinned main image
 
@@ -163,9 +167,10 @@ with `kubectl` in the same order and proved the dependency chain.
   [`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828),
   which signed the digest and attested the CycloneDX SBOM, BuildKit
   provenance, and image security receipt, then verified all four records.
-- A live Argo CD sync was not performed in the disposable cluster because the
-  cluster did not run Argo CD controllers. The wave ordering was replayed
-  directly with `kubectl` in the same order.
+- In the initial disposable-cluster run, Argo CD controllers were not installed,
+  so the wave ordering was replayed directly with `kubectl`. The 2026-12-17 run
+  installed Argo CD v2.13.0 and completed a live sync of `aida-staging` from
+  `main` at `28c6d7ec23387633c91c320e469cb7633b7b8db7` with this digest pinned.
 
 ## Audit follow-up hardening (static and CI evidence)
 
@@ -221,7 +226,148 @@ five-layer scanner or the Phase 3 receipts:
   and the triage pass, GitHub code scanning reports 0 open alerts (506
   fixed/closed and 75 dismissed as unfixed upstream, as of 2026-12-17).
 
+## Live disposable-cluster acceptance run (2026-12-17)
+
+A fresh disposable kind cluster (`aida-acceptance`, Kubernetes v1.31.0, one
+control-plane node) ran the operator-facing Phase 5 checks end to end on
+2026-12-17. The cluster used the pinned signed `main` image
+`ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31`
+imported into the kind node, and the chart versions listed under
+[Environment](#environment). The checks below used disposable-cluster
+substitutions only (a fake External Secrets provider, a self-signed ingress TLS
+secret, and a cluster-local Kyverno CA patch); no repository manifest was
+changed for the run.
+
+### Production ExternalSecret sync
+
+External Secrets Operator chart `2.15.0` (app `v2.15.0`) ran in
+`external-secrets` with its `external-secrets`,
+`external-secrets-cert-controller`, and `external-secrets-webhook` Deployments
+`Running` on `ghcr.io/external-secrets/external-secrets:v2.15.0`. For this
+disposable cluster, `ClusterSecretStore/aida-secrets` used the ESO `fake`
+provider seeded with test values for the three documented production remote
+keys, standing in for the operator's real secret backend. Applying the
+production overlay produced:
+
+- `ExternalSecret/aida-service-secrets` in `ai-devsecops-prod` with
+  `Ready=True`, reason `SecretSynced`, message `secret synced`.
+- `Secret/aida-service-secrets` materialized with
+  `SECURITY_SERVICE_DATABASE_URL`, `SECURITY_SERVICE_JWT_SECRET`, and
+  `SECURITY_SERVICE_METRICS_TOKEN`, owned by the `ExternalSecret`
+  (`creationPolicy: Owner`, `deletionPolicy: Retain`).
+
+### Kyverno audit policies and PolicyReports
+
+Kyverno chart `3.10.0` (app `v1.20.0`) ran in `kyverno`. Applying
+`deploy/kyverno/overlays/audit` made all four policies report `READY=true` with
+`validationActions: [Audit]`:
+`ValidatingPolicy/aida-image-reference-audit`,
+`ValidatingPolicy/aida-pod-security-audit`,
+`ValidatingPolicy/aida-workload-baseline-audit`, and
+`ImageValidatingPolicy/aida-image-provenance-audit`. The disposable controllers
+used the node CA bundle mounted through `ConfigMap/kyverno-node-ca` with a
+writable `/tmp` (`SSL_CERT_FILE` and `HOME`) because the local
+`sourcemation/*:1.20.0` mirror images did not include a CA bundle; the
+background and cleanup controllers were scaled to zero to fit the single-node
+test environment.
+
+The reports controller produced 17 `PolicyReport` objects in
+`ai-devsecops-staging` covering the staged workloads and Jobs: 14 reports had
+`fail: 0` with `pass: 4`, while three reports (`CronJob/aida-postgres-backup`,
+`Job/aida-postgres-backup-acceptance`, and `Job/aida-object-store-bucket`) had
+one failure each (3 failed checks total) for the
+`aida-workload-baseline-audit` liveness/readiness-probe rule. Because the
+overlay is audit-only, all of those workloads were admitted.
+
+### Staging deploy, ingress, and backup
+
+`deploy/kubernetes/bootstrap-secrets.sh` created
+`aida-object-store-secrets`, `aida-postgres-secrets`, and
+`aida-service-secrets` (64-character JWT secret) in `ai-devsecops-staging`, and
+a self-signed `aida-staging-tls` Secret covered `aida-staging.example.com`.
+Applying the staging overlay completed:
+
+- `Job/aida-migrate` and `Job/aida-object-store-bucket` succeeded, logging
+  `Database schema is ready.` and `created bucket aida-artifacts`.
+- `StatefulSet/aida-postgres` and `StatefulSet/aida-object-store` pods and the
+  `aida-api` and `aida-worker` Deployments became `Running` and `Ready`;
+  `/healthz` and `/readyz` returned `200`.
+
+ingress-nginx controller `v1.15.1` ran as the `nginx` `IngressClass`.
+Port-forward checks against `Ingress/aida-api` with
+`Host: aida-staging.example.com` observed:
+
+- HTTP returned `308 Permanent Redirect` to
+  `https://aida-staging.example.com/healthz`.
+- HTTPS with the self-signed certificate returned `200` with body
+  `{"status":"ok"}` and header
+  `Strict-Transport-Security: max-age=31536000; includeSubDomains`.
+- The generated controller configuration contained
+  `force_ssl_redirect`/`ssl_redirect` enabled, `client_max_body_size 32m`, and
+  `proxy_read_timeout 60s` / `proxy_send_timeout 60s`.
+
+The backup CronJob ran as an on-demand Job `aida-postgres-backup-acceptance`
+from `cronjob/aida-postgres-backup` and completed.
+`PersistentVolumeClaim/aida-postgres-backups` was `Bound` (5Gi). A helper Pod
+mounting the PVC found `/backups/aida-20261217T131645Z.dump` (32,013 bytes), and
+`pg_restore --list` succeeded with 90 TOC entries.
+
+### PolicyReport forwarding and dashboard
+
+The tenant bootstrap path created tenant `demo` with administrator
+`demo-admin`. An HS256 token for `sub=demo-admin` signed with the staging
+`SECURITY_SERVICE_JWT_SECRET` (staging has no issuer/audience configured)
+authenticated to the service API. Forwarding the 17 staging PolicyReports with
+`scripts/forward_policy_reports.py` reported `forwarded: 17`, `loaded: 17`, and
+`created: 17` on the first run; repeating the same forward returned
+`created: 0`, `unchanged: 17`, and `forwarded: 17`, confirming idempotency.
+
+- `GET /api/v1/tenants/demo/policy-reports` returned `200` with `total: 17`.
+- `GET /api/v1/tenants/demo/policy-reports/{id}` returned `200` with sanitized
+  results (for example `aida-image-provenance-audit` and
+  `aida-image-reference-audit` `pass` entries).
+- `GET /api/v1/tenants/demo/dashboard` returned `200` with
+  `policy_reports.total_reports: 17`, `compliant_reports: 14`,
+  `failing_reports: 3`, `failed_checks: 3`, three violation entries, and
+  namespace statistics for `ai-devsecops-staging`.
+- `GET /api/v1/tenants/other/policy-reports` returned `404`.
+
+### Argo CD live sync
+
+Argo CD chart `7.7.0` (app `v2.13.0`) ran in `argocd` with the
+`argocd-application-controller-0`, `argocd-repo-server`, `argocd-server`,
+`argocd-redis`, and `argocd-applicationset-controller` Pods `Running` and
+`Ready` (and the `argocd-redis-secret-init` Job completed). Applying the
+rendered `deploy/argocd` manifests created `AppProject/ai-devsecops` and its
+five Applications.
+
+`Application/aida-staging` completed a live automated sync from
+`https://github.com/jesser0103/AI-DevSecOps.git` at `targetRevision: main`
+(path `deploy/kubernetes/overlays/staging`) to namespace
+`ai-devsecops-staging`:
+
+- Status `Synced` and `Healthy`; operation phase `Succeeded`, started
+  `2026-12-17T13:21:52Z` and finished `2026-12-17T13:26:46Z` with message
+  `successfully synced (no more tasks)`.
+- Compared revision `28c6d7ec23387633c91c320e469cb7633b7b8db7`.
+- Sync result contained 21 Sync-phase resources plus the PostSync
+  `Job/aida-object-store-bucket` hook, all with `hookPhase: Succeeded`; the
+  wave ordering was Namespace (wave `-3`), data stores/Services/PVC/CronJob/
+  NetworkPolicies (wave `-2`), `Job/aida-migrate` (wave `-1`), and the runtime
+  ConfigMap/Services/Deployments/Ingress, followed by the PostSync bucket Job.
+- Deployments, StatefulSets, the PVC, and the Ingress reported `Healthy`, and
+  the completed migration Job remained in the namespace with
+  `Force=true,Replace=true` and no TTL.
+
+`Application/aida-policies-audit` also reached `Synced` and `Healthy` with a
+succeeded operation at the same revision. The disposable single-node cluster
+was CPU-constrained, so the run did not complete sync for the remaining
+Applications (`aida-dev`, `aida-production`, and `aida-policies-enforce`);
+they were accepted by the Argo CD CRDs but are not part of the staging
+acceptance result.
+
 Live validation of the new ExternalSecret sync, backup Job execution, ingress
-annotations, and PolicyReport forwarding against a disposable cluster remains
-an operator acceptance step. Static rendering, schema validation, policy tests,
-migration/dashboard tests, and forwarder tests cover the repository side.
+annotations, PolicyReport forwarding, and Argo CD staging sync was completed on
+2026-12-17 and is recorded above. Static rendering, schema validation, policy
+tests, migration/dashboard tests, and forwarder tests continue to cover the
+repository side.
