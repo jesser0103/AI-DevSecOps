@@ -14,6 +14,8 @@ resources:
   - resources/mutable-tag.yaml
   - resources/privileged.yaml
   - resources/privileged-init.yaml
+  - resources/unlabeled.yaml
+  - resources/unlabeled-good.yaml
   - resources/migrate.yaml
 results:
   - policy: aida-image-provenance
@@ -117,3 +119,53 @@ results:
     resources:
       - aida-privileged-init
     result: pass
+  - policy: aida-image-provenance
+    rule: aida-image-provenance
+    isImageValidatingPolicy: true
+    kind: Pod
+    resources:
+      - aida-unlabeled
+    result: fail
+  - policy: aida-image-provenance
+    rule: aida-image-provenance
+    isImageValidatingPolicy: true
+    kind: Pod
+    resources:
+      - aida-unlabeled-good
+    result: pass
+  - policy: aida-image-reference
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-unlabeled
+    result: fail
+  - policy: aida-image-reference
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-unlabeled-good
+    result: pass
+  - policy: aida-pod-security
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-unlabeled
+    result: fail
+  - policy: aida-pod-security
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-unlabeled-good
+    result: pass
+  - policy: aida-workload-baseline
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-unlabeled
+    result: fail
+  - policy: aida-workload-baseline
+    rule: validation
+    kind: Pod
+    resources:
+      - aida-unlabeled-good
+    result: fail

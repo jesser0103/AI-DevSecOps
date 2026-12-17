@@ -7,7 +7,7 @@ import uuid
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
@@ -30,6 +30,7 @@ from ..service.models import (
     Finding,
     Membership,
     Override,
+    PolicyReport,
     Repository,
     ScanJob,
     Tenant,
@@ -69,6 +70,18 @@ from .schemas import (
     OverrideCreate,
     OverrideResponse,
     Page,
+    PolicyReportCounts,
+    PolicyReportDashboard,
+    PolicyReportIngestRequest,
+    PolicyReportIngestResponse,
+    PolicyReportIngestResult,
+    PolicyReportInput,
+    PolicyReportNamespaceSummary,
+    PolicyReportResponse,
+    PolicyReportResultResponse,
+    PolicyReportScopeResponse,
+    PolicyReportSummaryResponse,
+    PolicyReportViolation,
     RepositoryCreate,
     RepositoryResponse,
     RepositoryRisk,
@@ -95,6 +108,12 @@ OverrideRead = Annotated[TenantAccess, Depends(require_permission(Permission.OVE
 OverrideManage = Annotated[TenantAccess, Depends(require_permission(Permission.OVERRIDE_MANAGE))]
 MemberManage = Annotated[TenantAccess, Depends(require_permission(Permission.MEMBER_MANAGE))]
 ReceiptRead = Annotated[TenantAccess, Depends(require_permission(Permission.RECEIPT_READ))]
+PolicyReportRead = Annotated[
+    TenantAccess, Depends(require_permission(Permission.POLICY_REPORT_READ))
+]
+PolicyReportWrite = Annotated[
+    TenantAccess, Depends(require_permission(Permission.POLICY_REPORT_WRITE))
+]
 RepositoryManage = Annotated[
     TenantAccess, Depends(require_permission(Permission.REPOSITORY_MANAGE))
 ]
@@ -1213,6 +1232,348 @@ async def upload_artifact(
 
 
 # --------------------------------------------------------------------------- #
+# Forwarded Kyverno policy reports
+# --------------------------------------------------------------------------- #
+
+_POLICY_RESULT_KEYS = ("pass", "fail", "warn", "error", "skip")
+_POLICY_VIOLATION_ORDER = {"error": 0, "fail": 1, "warn": 2}
+
+
+def _policy_report_key(kind: str, namespace: str | None, name: str) -> str:
+    if kind == "ClusterPolicyReport":
+        return f"ClusterPolicyReport/{name}"
+    return f"PolicyReport/{namespace}/{name}"
+
+
+def _policy_report_digest(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return digest_bytes(canonical.encode("utf-8"))
+
+
+def _normalize_policy_report(item: PolicyReportInput) -> dict[str, Any]:
+    results: list[dict[str, Any]] = [
+        {
+            "policy": result.policy,
+            "rule": result.rule,
+            "result": result.result,
+            "severity": result.severity,
+            "message": result.message,
+        }
+        for result in item.results
+    ]
+    counts: dict[str, int] = dict.fromkeys(_POLICY_RESULT_KEYS, 0)
+    for result in results:
+        counts[str(result["result"])] += 1
+    scope = item.scope
+    scope_payload = {
+        "api_version": scope.api_version if scope is not None else None,
+        "kind": scope.kind if scope is not None else None,
+        "name": scope.name if scope is not None else None,
+        "namespace": scope.namespace if scope is not None else None,
+    }
+    digest_payload = {
+        "api_version": item.api_version,
+        "kind": item.kind,
+        "namespace": item.namespace,
+        "name": item.name,
+        "scope": scope_payload,
+        "results": results,
+    }
+    return {
+        "report_key": _policy_report_key(item.kind, item.namespace, item.name),
+        "api_version": item.api_version,
+        "kind": item.kind,
+        "namespace": item.namespace,
+        "name": item.name,
+        "scope_api_version": scope_payload["api_version"],
+        "scope_kind": scope_payload["kind"],
+        "scope_name": scope_payload["name"],
+        "scope_namespace": scope_payload["namespace"],
+        "pass_count": counts["pass"],
+        "fail_count": counts["fail"],
+        "warn_count": counts["warn"],
+        "error_count": counts["error"],
+        "skip_count": counts["skip"],
+        "result_count": len(results),
+        "results": results,
+        "report_digest": _policy_report_digest(digest_payload),
+    }
+
+
+def _apply_policy_report(
+    row: PolicyReport,
+    normalized: dict[str, Any],
+    *,
+    received_by: str,
+    now: datetime,
+) -> None:
+    row.report_key = normalized["report_key"]
+    row.api_version = normalized["api_version"]
+    row.kind = normalized["kind"]
+    row.namespace = normalized["namespace"]
+    row.name = normalized["name"]
+    row.scope_api_version = normalized["scope_api_version"]
+    row.scope_kind = normalized["scope_kind"]
+    row.scope_name = normalized["scope_name"]
+    row.scope_namespace = normalized["scope_namespace"]
+    row.pass_count = normalized["pass_count"]
+    row.fail_count = normalized["fail_count"]
+    row.warn_count = normalized["warn_count"]
+    row.error_count = normalized["error_count"]
+    row.skip_count = normalized["skip_count"]
+    row.result_count = normalized["result_count"]
+    row.results = normalized["results"]
+    row.report_digest = normalized["report_digest"]
+    row.received_by = received_by
+    row.received_at = now
+
+
+def _policy_report_summary(report: PolicyReport) -> PolicyReportSummaryResponse:
+    return PolicyReportSummaryResponse(
+        id=report.id,
+        api_version=report.api_version,
+        kind=report.kind,
+        namespace=report.namespace,
+        name=report.name,
+        scope=PolicyReportScopeResponse(
+            api_version=report.scope_api_version,
+            kind=report.scope_kind,
+            name=report.scope_name,
+            namespace=report.scope_namespace,
+        ),
+        counts=PolicyReportCounts(
+            passed=report.pass_count,
+            failed=report.fail_count,
+            warned=report.warn_count,
+            errored=report.error_count,
+            skipped=report.skip_count,
+            total=report.result_count,
+        ),
+        report_digest=report.report_digest,
+        received_by=report.received_by,
+        received_at=report.received_at,
+        updated_at=report.updated_at,
+    )
+
+
+def _policy_report_detail(report: PolicyReport) -> PolicyReportResponse:
+    summary = _policy_report_summary(report)
+    return PolicyReportResponse(
+        **summary.model_dump(),
+        results=[
+            PolicyReportResultResponse.model_validate(result)
+            for result in report.results
+            if isinstance(result, dict)
+        ],
+    )
+
+
+@router.post(
+    "/tenants/{tenant}/policy-reports/ingest",
+    response_model=PolicyReportIngestResponse,
+)
+async def ingest_policy_reports(
+    payload: PolicyReportIngestRequest,
+    session: SessionDep,
+    access: PolicyReportWrite,
+) -> PolicyReportIngestResponse:
+    """Create or update forwarded Kyverno reports for a tenant.
+
+    Reports are matched by report key (kind, namespace, and name). Re-sending
+    the same sanitized content is an idempotent no-op; changed content replaces
+    the stored snapshot and its canonical digest.
+    """
+    now = utcnow()
+    outcomes: list[tuple[PolicyReport, Literal["created", "updated", "unchanged"]]] = []
+    created = updated = unchanged = 0
+    try:
+        for item in payload.reports:
+            normalized = _normalize_policy_report(item)
+            existing = await session.scalar(
+                select(PolicyReport).where(
+                    PolicyReport.tenant_id == access.tenant.id,
+                    PolicyReport.report_key == normalized["report_key"],
+                )
+            )
+            outcome: Literal["created", "updated", "unchanged"]
+            if existing is None:
+                row = PolicyReport(tenant_id=access.tenant.id, created_at=now, updated_at=now)
+                _apply_policy_report(row, normalized, received_by=access.subject, now=now)
+                session.add(row)
+                await session.flush()
+                outcome = "created"
+                created += 1
+            elif existing.report_digest == normalized["report_digest"]:
+                row = existing
+                outcome = "unchanged"
+                unchanged += 1
+            else:
+                _apply_policy_report(existing, normalized, received_by=access.subject, now=now)
+                existing.updated_at = now
+                await session.flush()
+                row = existing
+                outcome = "updated"
+                updated += 1
+            outcomes.append((row, outcome))
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Policy report changed concurrently; retry the forward",
+        ) from None
+
+    for row, _ in outcomes:
+        await session.refresh(row)
+    return PolicyReportIngestResponse(
+        received=len(payload.reports),
+        created=created,
+        updated=updated,
+        unchanged=unchanged,
+        reports=[
+            PolicyReportIngestResult(report=_policy_report_summary(row), outcome=outcome)
+            for row, outcome in outcomes
+        ],
+    )
+
+
+@router.get(
+    "/tenants/{tenant}/policy-reports",
+    response_model=Page[PolicyReportSummaryResponse],
+)
+async def list_policy_reports(
+    session: SessionDep,
+    access: PolicyReportRead,
+    kind: str | None = Query(default=None, pattern=r"^(?:PolicyReport|ClusterPolicyReport)$"),
+    namespace: str | None = Query(default=None, max_length=63),
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    offset: int = Query(default=0, ge=0),
+) -> Page[PolicyReportSummaryResponse]:
+    conditions: list[Any] = [PolicyReport.tenant_id == access.tenant.id]
+    if kind is not None:
+        conditions.append(PolicyReport.kind == kind)
+    if namespace is not None:
+        conditions.append(PolicyReport.namespace == namespace)
+    total = await session.scalar(select(func.count()).select_from(PolicyReport).where(*conditions))
+    rows = await session.scalars(
+        select(PolicyReport)
+        .where(*conditions)
+        .order_by(PolicyReport.kind, PolicyReport.namespace, PolicyReport.name, PolicyReport.id)
+        .limit(limit)
+        .offset(offset)
+    )
+    items = [_policy_report_summary(report) for report in rows]
+    return Page.build(items, total=int(total or 0), limit=limit, offset=offset)
+
+
+@router.get(
+    "/tenants/{tenant}/policy-reports/{report_id}",
+    response_model=PolicyReportResponse,
+)
+async def get_policy_report(
+    report_id: uuid.UUID,
+    session: SessionDep,
+    access: PolicyReportRead,
+) -> PolicyReportResponse:
+    report = await session.scalar(
+        select(PolicyReport).where(
+            PolicyReport.id == report_id,
+            PolicyReport.tenant_id == access.tenant.id,
+        )
+    )
+    if report is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Policy report not found")
+    return _policy_report_detail(report)
+
+
+def _build_policy_report_dashboard(reports: list[PolicyReport]) -> PolicyReportDashboard:
+    violations: list[PolicyReportViolation] = []
+    namespace_stats: dict[str | None, dict[str, int]] = {}
+    failed_checks = warned_checks = errored_checks = 0
+    failing_reports = error_reports = compliant_reports = 0
+    for report in reports:
+        if report.fail_count > 0:
+            failing_reports += 1
+        if report.error_count > 0:
+            error_reports += 1
+        if report.fail_count == 0 and report.error_count == 0 and report.warn_count == 0:
+            compliant_reports += 1
+        failed_checks += report.fail_count
+        warned_checks += report.warn_count
+        errored_checks += report.error_count
+        stats = namespace_stats.setdefault(
+            report.namespace,
+            {
+                "reports": 0,
+                "failing_reports": 0,
+                "failed_checks": 0,
+                "warned_checks": 0,
+                "errored_checks": 0,
+            },
+        )
+        stats["reports"] += 1
+        if report.fail_count > 0 or report.error_count > 0:
+            stats["failing_reports"] += 1
+        stats["failed_checks"] += report.fail_count
+        stats["warned_checks"] += report.warn_count
+        stats["errored_checks"] += report.error_count
+        for raw in report.results:
+            if not isinstance(raw, dict):
+                continue
+            result = raw.get("result")
+            if result not in _POLICY_VIOLATION_ORDER:
+                continue
+            raw_severity = raw.get("severity")
+            violations.append(
+                PolicyReportViolation(
+                    report=report.name,
+                    namespace=report.namespace,
+                    policy=str(raw.get("policy", "")),
+                    rule=str(raw.get("rule", "")),
+                    result=str(result),
+                    severity=raw_severity if isinstance(raw_severity, str) else None,
+                    message=str(raw.get("message", "")),
+                    scope_kind=report.scope_kind,
+                    scope_name=report.scope_name,
+                    scope_namespace=report.scope_namespace,
+                )
+            )
+    violations.sort(
+        key=lambda item: (
+            _POLICY_VIOLATION_ORDER[item.result],
+            item.namespace or "",
+            item.report,
+            item.policy,
+            item.rule,
+            item.message,
+        )
+    )
+    namespaces = [
+        PolicyReportNamespaceSummary(namespace=namespace, **stats)
+        for namespace, stats in sorted(
+            namespace_stats.items(),
+            key=lambda item: (item[0] is not None, item[0] or ""),
+        )
+    ]
+    return PolicyReportDashboard(
+        total_reports=len(reports),
+        compliant_reports=compliant_reports,
+        failing_reports=failing_reports,
+        error_reports=error_reports,
+        failed_checks=failed_checks,
+        warned_checks=warned_checks,
+        errored_checks=errored_checks,
+        violations=violations[:20],
+        namespaces=namespaces,
+    )
+
+
+# --------------------------------------------------------------------------- #
 # Dashboard
 # --------------------------------------------------------------------------- #
 
@@ -1237,6 +1598,9 @@ async def _build_dashboard(
     )
     evidence_rows = list(
         await session.scalars(select(Evidence).where(Evidence.tenant_id == tenant_id))
+    )
+    policy_reports = list(
+        await session.scalars(select(PolicyReport).where(PolicyReport.tenant_id == tenant_id))
     )
 
     findings_by_job: dict[uuid.UUID, list[Finding]] = defaultdict(list)
@@ -1377,6 +1741,7 @@ async def _build_dashboard(
         models=models,
         model_drift=model_drift,
         evidence=EvidenceSummary(verified=verified, invalid=invalid),
+        policy_reports=_build_policy_report_dashboard(policy_reports),
     )
 
 

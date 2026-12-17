@@ -9,6 +9,7 @@ that a generic schema cannot express.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import re
 import subprocess
 import sys
@@ -21,8 +22,14 @@ import yaml
 
 APP_IMAGE = "ghcr.io/jesser0103/AI-DevSecOps".lower()
 DIGEST_IMAGE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
-WORKLOAD_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job"}
+WORKLOAD_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"}
 POLICY_KINDS = {"ValidatingPolicy", "ImageValidatingPolicy"}
+LINK_LOCAL_CIDR = ipaddress.ip_network("169.254.0.0/16")
+PRIVATE_CIDRS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
 
 
 class ManifestError(RuntimeError):
@@ -72,13 +79,26 @@ def annotations(document: Document) -> dict[str, Any]:
 
 
 def workload_pod_spec(document: Document) -> dict[str, Any] | None:
-    if document.value.get("kind") not in WORKLOAD_KINDS:
+    kind = document.value.get("kind")
+    if kind not in WORKLOAD_KINDS:
         return None
-    template = document.value.get("spec", {}).get("template")
+    spec = document.value.get("spec")
+    if not isinstance(spec, dict):
+        return None
+    if kind == "CronJob":
+        job_template = spec.get("jobTemplate")
+        if not isinstance(job_template, dict):
+            return None
+        job_spec = job_template.get("spec")
+        if not isinstance(job_spec, dict):
+            return None
+        template = job_spec.get("template")
+    else:
+        template = spec.get("template")
     if not isinstance(template, dict):
         return None
-    spec = template.get("spec")
-    return spec if isinstance(spec, dict) else None
+    pod_spec = template.get("spec")
+    return pod_spec if isinstance(pod_spec, dict) else None
 
 
 def containers(pod_spec: dict[str, Any]) -> Iterator[tuple[dict[str, Any], bool]]:
@@ -203,7 +223,7 @@ def validate_kubernetes(documents: list[Document], environment: str) -> None:
                 ),
                 f"{container_name}: CPU and memory requests and limits are required",
             )
-        if environment != "dev" and document.value.get("kind") != "Job":
+        if environment != "dev" and document.value.get("kind") not in {"Job", "CronJob"}:
             for container, is_init in containers(pod_spec):
                 if is_init:
                     continue
@@ -298,6 +318,352 @@ def validate_storage(documents: list[Document], environment: str) -> None:
         )
 
 
+def validate_secrets(documents: list[Document], environment: str) -> None:
+    plaintext = [d for d in documents if d.value.get("kind") == "Secret"]
+    require(
+        not plaintext,
+        f"{environment}: plaintext Secret manifests are not allowed; use the secret bootstrap script or a managed store",
+    )
+    external_secrets = [d for d in documents if d.value.get("kind") == "ExternalSecret"]
+    if environment != "production":
+        require(
+            not external_secrets,
+            f"{environment}: ExternalSecret is wired only in production",
+        )
+        return
+    require(
+        len(external_secrets) == 1,
+        "production: expected one ExternalSecret for aida-service-secrets",
+    )
+    document = external_secrets[0]
+    require(
+        metadata(document).get("name") == "aida-service-secrets",
+        "production: ExternalSecret must be named aida-service-secrets",
+    )
+    require(
+        annotations(document).get("argocd.argoproj.io/sync-wave") == "-2",
+        "production: ExternalSecret must exist before the migration Job (wave -2)",
+    )
+    spec = policy_spec(document)
+    require(
+        spec.get("secretStoreRef") == {"kind": "ClusterSecretStore", "name": "aida-secrets"},
+        "production: ExternalSecret must use the managed ClusterSecretStore aida-secrets",
+    )
+    target = spec.get("target")
+    require(
+        isinstance(target, dict)
+        and target.get("name") == "aida-service-secrets"
+        and target.get("creationPolicy") == "Owner"
+        and target.get("deletionPolicy") == "Retain",
+        "production: ExternalSecret must own aida-service-secrets and retain it on deletion",
+    )
+    refresh = spec.get("refreshInterval")
+    require(
+        isinstance(refresh, str) and refresh not in {"", "0s"},
+        "production: ExternalSecret must refresh credentials from the managed store",
+    )
+    data = spec.get("data")
+    require(isinstance(data, list) and data, "production: ExternalSecret must map secret keys")
+    mapped = {
+        item.get("secretKey"): item.get("remoteRef", {}).get("key")
+        for item in data
+        if isinstance(item, dict) and isinstance(item.get("remoteRef"), dict)
+    }
+    for key in (
+        "SECURITY_SERVICE_DATABASE_URL",
+        "SECURITY_SERVICE_JWT_SECRET",
+        "SECURITY_SERVICE_METRICS_TOKEN",
+    ):
+        remote_key = mapped.get(key)
+        require(
+            isinstance(remote_key, str) and bool(remote_key),
+            f"production: ExternalSecret must map {key} from the managed store",
+        )
+
+
+def validate_backups(documents: list[Document], environment: str) -> None:
+    cronjobs = {metadata(d).get("name"): d for d in documents if d.value.get("kind") == "CronJob"}
+    pvcs = {
+        metadata(d).get("name"): d
+        for d in documents
+        if d.value.get("kind") == "PersistentVolumeClaim"
+    }
+    if environment == "production":
+        require(
+            "aida-postgres-backup" not in cronjobs,
+            "production: in-cluster PostgreSQL backups are not allowed; use managed provider backups",
+        )
+        require(
+            "aida-postgres-backups" not in pvcs,
+            "production: in-cluster PostgreSQL backup storage is not allowed",
+        )
+        return
+
+    backup = cronjobs.get("aida-postgres-backup")
+    require(backup is not None, f"{environment}: PostgreSQL backup CronJob is required")
+    assert backup is not None
+    require(
+        annotations(backup).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{environment}: PostgreSQL backup CronJob must be applied in wave -2",
+    )
+    spec = policy_spec(backup)
+    require(
+        isinstance(spec.get("schedule"), str) and bool(spec["schedule"]),
+        f"{environment}: PostgreSQL backup needs a schedule",
+    )
+    require(
+        spec.get("concurrencyPolicy") == "Forbid",
+        f"{environment}: PostgreSQL backups must not overlap",
+    )
+    job_template = spec.get("jobTemplate")
+    require(isinstance(job_template, dict), f"{environment}: PostgreSQL backup needs a jobTemplate")
+    job_spec = job_template.get("spec")
+    require(isinstance(job_spec, dict), f"{environment}: PostgreSQL backup needs a Job spec")
+    require(
+        isinstance(job_spec.get("backoffLimit"), int) and job_spec["backoffLimit"] <= 3,
+        f"{environment}: PostgreSQL backup retries must be bounded",
+    )
+    require(
+        isinstance(job_spec.get("activeDeadlineSeconds"), int),
+        f"{environment}: PostgreSQL backup needs an activeDeadlineSeconds bound",
+    )
+    template = job_spec.get("template")
+    require(isinstance(template, dict), f"{environment}: backup template is required")
+    template_metadata = template.get("metadata") if isinstance(template, dict) else None
+    pod_labels = template_metadata.get("labels", {}) if isinstance(template_metadata, dict) else {}
+    require(
+        pod_labels.get("app.kubernetes.io/part-of") == "ai-devsecops",
+        f"{environment}: backup pods must be selected by the application egress policy",
+    )
+    pod_spec = template.get("spec")
+    require(isinstance(pod_spec, dict), f"{environment}: backup pod spec is required")
+    require(
+        pod_spec.get("restartPolicy") == "OnFailure",
+        f"{environment}: PostgreSQL backup must restart on failure",
+    )
+    backup_containers = [
+        container
+        for container in pod_spec.get("containers", [])
+        if isinstance(container, dict) and container.get("name") == "backup"
+    ]
+    require(
+        len(backup_containers) == 1,
+        f"{environment}: PostgreSQL backup container 'backup' is required",
+    )
+    container = backup_containers[0]
+    command = "\n".join(
+        part
+        for part in [*(container.get("command") or []), *(container.get("args") or [])]
+        if isinstance(part, str)
+    )
+    require(
+        "pg_dump" in command and "pg_restore --list" in command,
+        f"{environment}: PostgreSQL backup must dump and verify the archive",
+    )
+    require(
+        "-mtime" in command and ("rm -f" in command or "-delete" in command),
+        f"{environment}: PostgreSQL backup must prune expired archives",
+    )
+    env = {
+        entry.get("name"): entry
+        for entry in container.get("env", [])
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    }
+    password = env.get("PGPASSWORD", {})
+    require(
+        "value" not in password
+        and password.get("valueFrom", {}).get("secretKeyRef", {}).get("name")
+        == "aida-postgres-secrets",
+        f"{environment}: PostgreSQL backup must read the password from aida-postgres-secrets",
+    )
+    retention = env.get("BACKUP_RETENTION_DAYS", {}).get("value")
+    require(
+        isinstance(retention, str) and retention.isdigit() and 1 <= int(retention) <= 30,
+        f"{environment}: PostgreSQL backup retention must be 1-30 days",
+    )
+    volumes = {
+        volume.get("name"): volume
+        for volume in pod_spec.get("volumes", [])
+        if isinstance(volume, dict)
+    }
+    require(
+        any(
+            isinstance(volume, dict)
+            and volume.get("persistentVolumeClaim", {}).get("claimName") == "aida-postgres-backups"
+            for volume in volumes.values()
+        ),
+        f"{environment}: PostgreSQL backup must write to aida-postgres-backups",
+    )
+
+    pvc = pvcs.get("aida-postgres-backups")
+    require(pvc is not None, f"{environment}: aida-postgres-backups PVC is required")
+    assert pvc is not None
+    require(
+        annotations(pvc).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{environment}: backup PVC must be applied in wave -2",
+    )
+    pvc_spec = policy_spec(pvc)
+    require(
+        pvc_spec.get("accessModes") == ["ReadWriteOnce"],
+        f"{environment}: backup PVC must use ReadWriteOnce",
+    )
+    storage = pvc_spec.get("resources", {}).get("requests", {}).get("storage")
+    require(
+        isinstance(storage, str)
+        and storage.endswith("Gi")
+        and storage[:-2].isdigit()
+        and int(storage[:-2]) >= 1,
+        f"{environment}: backup PVC must request at least 1Gi",
+    )
+
+
+def validate_ingress(documents: list[Document], environment: str) -> None:
+    ingresses = [d for d in documents if d.value.get("kind") == "Ingress"]
+    if environment == "dev":
+        require(not ingresses, "dev: ingress is not expected")
+        return
+    require(len(ingresses) == 1, f"{environment}: expected one Ingress")
+    ingress = ingresses[0]
+    spec = policy_spec(ingress)
+    require(
+        spec.get("ingressClassName") == "nginx",
+        f"{environment}: Ingress must use the nginx class",
+    )
+    annotations_map = annotations(ingress)
+    require(
+        annotations_map.get("nginx.ingress.kubernetes.io/force-ssl-redirect") == "true",
+        f"{environment}: Ingress must force HTTPS redirects",
+    )
+    require(
+        annotations_map.get("nginx.ingress.kubernetes.io/hsts") == "true",
+        f"{environment}: Ingress must enable HSTS",
+    )
+    hsts_age = annotations_map.get("nginx.ingress.kubernetes.io/hsts-max-age")
+    require(
+        isinstance(hsts_age, str) and hsts_age.isdigit() and int(hsts_age) >= 31536000,
+        f"{environment}: Ingress HSTS max-age must be at least one year",
+    )
+    body_size = annotations_map.get("nginx.ingress.kubernetes.io/proxy-body-size")
+    match = re.fullmatch(r"(\d+)m", body_size) if isinstance(body_size, str) else None
+    require(
+        match is not None and 1 <= int(match.group(1)) <= 64,
+        f"{environment}: Ingress proxy-body-size must be bounded (1m-64m)",
+    )
+    for timeout_key in (
+        "nginx.ingress.kubernetes.io/proxy-read-timeout",
+        "nginx.ingress.kubernetes.io/proxy-send-timeout",
+    ):
+        timeout = annotations_map.get(timeout_key)
+        require(
+            isinstance(timeout, str) and timeout.isdigit() and 1 <= int(timeout) <= 120,
+            f"{environment}: Ingress {timeout_key} must be bounded",
+        )
+    tls = spec.get("tls")
+    require(
+        isinstance(tls, list) and len(tls) == 1 and isinstance(tls[0], dict),
+        f"{environment}: Ingress must define one TLS block",
+    )
+    tls_block = tls[0]
+    tls_hosts = tls_block.get("hosts")
+    require(
+        isinstance(tls_hosts, list) and len(tls_hosts) == 1 and isinstance(tls_hosts[0], str),
+        f"{environment}: Ingress TLS must cover exactly one host",
+    )
+    host = tls_hosts[0]
+    require(
+        bool(host) and "*" not in host,
+        f"{environment}: Ingress host must be a concrete DNS name",
+    )
+    expected_secret = f"aida-{'production' if environment == 'production' else environment}-tls"
+    require(
+        tls_block.get("secretName") == expected_secret,
+        f"{environment}: Ingress TLS secret must be {expected_secret}",
+    )
+    rules = spec.get("rules")
+    require(
+        isinstance(rules, list) and len(rules) == 1 and isinstance(rules[0], dict),
+        f"{environment}: Ingress must define one rule",
+    )
+    rule = rules[0]
+    require(
+        rule.get("host") == host,
+        f"{environment}: Ingress rule host must match the TLS host",
+    )
+    require(
+        rule.get("http", {}).get("paths")
+        == [
+            {
+                "path": "/",
+                "pathType": "Prefix",
+                "backend": {"service": {"name": "aida-api", "port": {"number": 80}}},
+            }
+        ],
+        f"{environment}: Ingress must route only / to aida-api:80",
+    )
+
+
+def validate_network_egress(documents: list[Document], environment: str) -> None:
+    policies = [d for d in documents if d.value.get("kind") == "NetworkPolicy"]
+    saw_public_rule = False
+    for policy in policies:
+        name = metadata(policy).get("name", "<unnamed>")
+        spec = policy_spec(policy)
+        if "Egress" not in spec.get("policyTypes", []):
+            continue
+        for rule in spec.get("egress", []) or []:
+            if not isinstance(rule, dict):
+                continue
+            ports = {
+                entry.get("port")
+                for entry in rule.get("ports", []) or []
+                if isinstance(entry, dict)
+            }
+            for peer in rule.get("to", []) or []:
+                if not isinstance(peer, dict):
+                    continue
+                block = peer.get("ipBlock")
+                if not isinstance(block, dict):
+                    continue
+                cidr = block.get("cidr")
+                if not isinstance(cidr, str):
+                    continue
+                network = ipaddress.ip_network(cidr, strict=False)
+                excepts = {
+                    ipaddress.ip_network(value, strict=False)
+                    for value in block.get("except", []) or []
+                    if isinstance(value, str)
+                }
+                if network == ipaddress.ip_network("0.0.0.0/0"):
+                    saw_public_rule = True
+                    require(
+                        any(item.overlaps(LINK_LOCAL_CIDR) for item in excepts),
+                        f"{environment}: {name} public egress must exclude the metadata address range",
+                    )
+                    for private in PRIVATE_CIDRS:
+                        require(
+                            any(item.overlaps(private) for item in excepts),
+                            f"{environment}: {name} public egress must exclude private ranges",
+                        )
+                    require(
+                        5432 not in ports,
+                        f"{environment}: {name} must not expose PostgreSQL to public egress",
+                    )
+                    continue
+                require(
+                    not network.overlaps(LINK_LOCAL_CIDR),
+                    f"{environment}: {name} must not allow the metadata address range",
+                )
+                if any(network.overlaps(private) for private in PRIVATE_CIDRS):
+                    require(
+                        bool(ports) and ports <= {5432, 443},
+                        f"{environment}: {name} private egress must be limited to PostgreSQL 5432 and HTTPS 443",
+                    )
+    require(
+        saw_public_rule,
+        f"{environment}: public HTTPS/SSH egress NetworkPolicy rule is required",
+    )
+
+
 def validate_sync_order(documents: list[Document], environment: str) -> None:
     namespace_suffix = "prod" if environment == "production" else environment
     by_kind_name = {
@@ -386,6 +752,21 @@ def validate_kyverno(documents: list[Document], mode: str) -> None:
             spec.get("validationActions") == [expected_action],
             f"{mode}: {name} must use validationActions [{expected_action}]",
         )
+        match_constraints = spec.get("matchConstraints")
+        require(
+            isinstance(match_constraints, dict),
+            f"{mode}: {name} must declare matchConstraints",
+        )
+        # Policies are scoped by namespace in matchConditions. A label selector
+        # would let a workload bypass every policy by dropping the label.
+        require(
+            "objectSelector" not in match_constraints,
+            f"{mode}: {name} must not use an objectSelector label bypass",
+        )
+        require(
+            "namespaceSelector" not in match_constraints,
+            f"{mode}: {name} must scope namespaces in matchConditions",
+        )
         expected_failure_policy = "Ignore" if mode == "audit" else "Fail"
         require(
             spec.get("failurePolicy") == expected_failure_policy,
@@ -405,6 +786,10 @@ def validate_kyverno(documents: list[Document], mode: str) -> None:
         require(
             isinstance(expression, str) and "ai-devsecops-" in expression,
             f"{mode}: {name} must scope its namespace match",
+        )
+        require(
+            "app.kubernetes.io/part-of" not in expression,
+            f"{mode}: {name} must not scope enforcement with workload labels",
         )
         if mode == "audit":
             require(
@@ -503,6 +888,10 @@ def main() -> int:
             validate_kubernetes(documents, environment)
             validate_app_image(documents, environment)
             validate_storage(documents, environment)
+            validate_secrets(documents, environment)
+            validate_backups(documents, environment)
+            validate_ingress(documents, environment)
+            validate_network_egress(documents, environment)
             validate_sync_order(documents, environment)
             print(f"kubernetes/{environment}: ok")
 

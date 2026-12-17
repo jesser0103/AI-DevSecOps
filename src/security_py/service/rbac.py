@@ -23,6 +23,8 @@ class Permission(StrEnum):
     FINDING_UPDATE = "finding:update"
     OVERRIDE_READ = "override:read"
     OVERRIDE_MANAGE = "override:manage"
+    POLICY_REPORT_READ = "policy_report:read"
+    POLICY_REPORT_WRITE = "policy_report:write"
     RECEIPT_READ = "receipt:read"
     REPOSITORY_MANAGE = "repository:manage"
     MEMBER_MANAGE = "member:manage"
@@ -35,6 +37,7 @@ _DEVELOPER_PERMISSIONS = frozenset(
         Permission.SCAN_READ,
         Permission.FINDING_READ,
         Permission.OVERRIDE_READ,
+        Permission.POLICY_REPORT_READ,
         Permission.RECEIPT_READ,
         Permission.DASHBOARD_READ,
     }
@@ -49,6 +52,7 @@ _REVIEWER_PERMISSIONS = _DEVELOPER_PERMISSIONS | frozenset(
 
 _SECURITY_ENGINEER_PERMISSIONS = _REVIEWER_PERMISSIONS | frozenset(
     {
+        Permission.POLICY_REPORT_WRITE,
         Permission.REPOSITORY_MANAGE,
     }
 )

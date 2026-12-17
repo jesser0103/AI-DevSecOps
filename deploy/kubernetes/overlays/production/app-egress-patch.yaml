@@ -1,3 +1,6 @@
+# Replace the two private CIDRs below with the exact managed PostgreSQL and
+# S3 endpoint ranges before production admission. Keep the ports restricted to
+# 5432 and 443; never widen these rules to 0.0.0.0/0.
 - op: add
   path: /spec/egress/-
   value:

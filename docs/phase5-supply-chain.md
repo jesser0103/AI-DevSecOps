@@ -1,8 +1,9 @@
 # Phase 5: Image publishing and supply-chain attestations
 
 The service image is published to GHCR, signed keylessly with Sigstore/Cosign,
-and carries a CycloneDX SBOM and SLSA provenance attestation. Publishing is
-gated on the full CI suite and the container smoke test.
+and carries a CycloneDX SBOM, SLSA provenance, and a digest-backed image
+security receipt attestation. Publishing is gated on the full CI suite and the
+container smoke test.
 
 ## Published image
 
@@ -65,14 +66,21 @@ Each published digest is signed and attested:
 | Image signature | Cosign keyless | signature |
 | CycloneDX SBOM | Trivy scan of the pushed digest | `cyclonedx` |
 | SLSA v0.2 provenance | Buildx `provenance: mode=max` | `slsaprovenance` |
+| Image security receipt | `security_py.receipts.image` | `https://ai-devsecops.dev/attestations/security-receipt/v1` |
+
+The image security receipt binds the commit SHA, published digest, platform,
+workflow identity, run ID, SBOM digest, and provenance digest. It is verified
+locally before signing and is covered by the same keyless signature as the
+image.
 
 The provenance includes the BuildKit builder ID, pinned base-image material
 digests, the Dockerfile entry point, and the Git revision. The publish job
 extracts the provenance predicate produced by Buildx and signs it with Cosign;
 it does not synthesize provenance separately from the build.
 
-The job verifies its own signature and both attestations immediately after
-signing. A failed verification fails the workflow.
+The job verifies its own signature and all three attestations immediately after
+signing. A failed verification raises an error in Cosign and fails the
+workflow.
 
 ## Verify an image
 
@@ -118,7 +126,17 @@ cosign verify-attestation --type slsaprovenance \
   "$IMAGE"
 ```
 
-To inspect the attestation payload:
+Verify the image security receipt attestation:
+
+```bash
+cosign verify-attestation \
+  --type https://ai-devsecops.dev/attestations/security-receipt/v1 \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer "$ISSUER" \
+  "$IMAGE"
+```
+
+To inspect an attestation payload:
 
 ```bash
 cosign verify-attestation --type slsaprovenance \
@@ -149,8 +167,9 @@ The `publish-image` job:
 - builds `linux/amd64` with Buildx and pushes to GHCR;
 - records the resulting digest and extracts BuildKit provenance;
 - generates a CycloneDX SBOM from the pushed digest;
-- signs the digest and attests the SBOM and provenance with Cosign;
-- verifies the signature and both attestations;
+- creates and verifies the digest-backed image security receipt;
+- signs the digest and attests the SBOM, provenance, and image security receipt with Cosign;
+- verifies the signature and all three attestations;
 - uploads the digest reference and evidence as a workflow artifact.
 
 Pull requests and non-`main` branches do not publish. They use the existing
@@ -167,4 +186,5 @@ release-tag identities.
 - `main` and `latest` tags are mutable; deploy by digest.
 - The image is signed after it is pushed. Consumers must verify the digest they
   pull, not only the tag they requested.
-- Kyverno enforcement and admission-time verification are later Phase 5 steps.
+- Production Kubernetes admission and Kyverno enforcement are documented in
+  [`phase5-kubernetes.md`](phase5-kubernetes.md).

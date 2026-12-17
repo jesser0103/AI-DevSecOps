@@ -35,15 +35,19 @@ sigstore cache path. No repository manifest was changed.
 ## Static validation
 
 - `python scripts/validate_manifests.py` passes for `dev`, `staging`,
-  `production`, `kyverno/audit`, `kyverno/enforce`, and `argocd`.
-- `kustomize build` plus `kubeconform -strict` against Kubernetes 1.31:
-  19/19 valid resources in `dev`, 20/20 in `staging`, and 15/15 in
-  `production`.
-- `kyverno test deploy/kyverno/tests --require-tests`: 16/16 with registry
-  access. With GHCR unreachable the first run was 13/16 because the three
-  `aida-image-provenance` checks returned a registry lookup error; those three
-  now pass. `wrong-identity` fails verification because its keyless
-  certificate SAN is
+  `production`, `kyverno/audit`, `kyverno/enforce`, and `argocd`. The validator
+  also enforces managed-secret wiring, PostgreSQL backup manifests, ingress
+  TLS/HSTS/timeout bounds, NetworkPolicy metadata exclusions, and the Kyverno
+  namespace-only scoping contract.
+- `kustomize build` plus `kubeconform -strict` against Kubernetes 1.31 (with the
+  External Secrets CRD schema pinned to a CRDs-catalog commit): 21/21 valid
+  resources in `dev`, 22/22 in `staging`, and 16/16 in `production`.
+- `kyverno test deploy/kyverno/tests --require-tests`: 24/24 expectations across
+  the original six fixtures plus the `unlabeled` and `unlabeled-good` fixtures
+  and the migration fixture. The label-bypass removal checks passed locally
+  with an isolated `DOCKER_CONFIG`; the two new fixtures prove dropping
+  `app.kubernetes.io/part-of` or other labels no longer skips any policy.
+  `wrong-identity` fails verification because its keyless certificate SAN is
   `https://github.com/jesser0103/AI-DevSecOps/.github/workflows/ci.yml@refs/heads/phase5/containerize`
   instead of the required `refs/heads/main` identity.
 - CI run
@@ -55,13 +59,16 @@ sigstore cache path. No repository manifest was changed.
 - The Trivy repository scan skips `deploy/kyverno/tests/resources` because
   those fixtures intentionally violate pod security to exercise the admission
   policies. All other repository findings remain enforced at HIGH/CRITICAL.
+- Local Trivy configuration scans of `deploy/kubernetes` at HIGH/CRITICAL
+  reported zero findings after adding the ExternalSecret and backup
+  manifests.
 
 ## Audit acceptance
 
 The audit overlay was applied to the cluster. All four policies became
-`Ready`. The six fixtures were admitted to `ai-devsecops-staging`, whose
-Pod Security labels are `audit` and `warn`, so Kyverno could evaluate them
-without Pod Security blocking admission first.
+`Ready`. The original six fixtures were admitted to `ai-devsecops-staging`,
+whose Pod Security labels are `audit` and `warn`, so Kyverno could evaluate
+them without Pod Security blocking admission first.
 
 PolicyReports from the run:
 
@@ -150,3 +157,49 @@ with `kubectl` in the same order and proved the dependency chain.
 - A live Argo CD sync was not performed in the disposable cluster because the
   cluster did not run Argo CD controllers. The wave ordering was replayed
   directly with `kubectl` in the same order.
+
+## Audit follow-up hardening (static and CI evidence)
+
+The follow-up changes extend the Phase 5 controls without rewriting the
+five-layer scanner or the Phase 3 receipts:
+
+- **Image security receipt**: `security_py.receipts.image` creates and verifies
+  a receipt binding the commit, digest, platform, workflow identity, run ID,
+  SBOM digest, provenance digest, and `APPROVE` decision. The publish job
+  creates and verifies it before Cosign attests it. The pinned `main` digest
+  above predates this step, so the Kyverno receipt-attestation requirement is
+  staged for the next `main` publication and its follow-up digest pin.
+- **Kyverno scoping**: the four policies no longer use an `objectSelector`
+  label match. They match the service namespaces with one CEL
+  `matchConditions` entry. The `unlabeled` and `unlabeled-good` fixtures are
+  included in the 24 CLI expectations.
+- **PolicyReport forwarding**: the service stores normalized Kyverno reports in
+  PostgreSQL through the `c3d9f0a1b2e4` migration, exposes tenant-scoped ingest,
+  list, and detail endpoints with `policy_report:read`/`policy_report:write`,
+  and adds PolicyReport summaries and up to 20 open violations to the dashboard.
+  `scripts/forward_policy_reports.py` sanitizes, deduplicates, batches, and
+  forwards reports (or validates them with `--dry-run`). Focused service,
+  migration, forwarder, receipt, and SARIF-filter tests pass locally.
+- **Production secrets**: the production overlay renders an
+  `external-secrets.io/v1` `ExternalSecret` named `aida-service-secrets` backed
+  by `ClusterSecretStore/aida-secrets`, with the three remote keys documented
+  in [`phase5-kubernetes.md`](phase5-kubernetes.md). The validator rejects
+  plaintext Secret manifests.
+- **PostgreSQL backups**: development and staging render the nightly
+  `aida-postgres-backup` CronJob and `aida-postgres-backups` PVC with
+  `pg_dump -Fc`, `pg_restore --list` verification, and retention pruning;
+  production is validated to exclude both.
+- **Ingress and egress**: staging and production ingress manifests force SSL
+  redirects, send HSTS for one year, and bound body size and proxy timeouts.
+  The base egress policy excludes `169.254.0.0/16`; production private egress is
+  restricted to PostgreSQL `5432` and S3 `443` on placeholder `10.0.0.0/8`
+  ranges that must be replaced with real endpoint CIDRs before deployment.
+- **Code-scanning hygiene**: `scripts/filter_sarif.py` uploads HIGH/CRITICAL
+  copies of Trivy SARIF results to code scanning while the complete reports
+  remain workflow artifacts. Existing open code-scanning alerts are expected to
+  close or remain triaged after the filtered uploads run on `main`.
+
+Live validation of the new ExternalSecret sync, backup Job execution, ingress
+annotations, and PolicyReport forwarding against a disposable cluster remains
+an operator acceptance step. Static rendering, schema validation, policy tests,
+migration/dashboard tests, and forwarder tests cover the repository side.

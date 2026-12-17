@@ -310,6 +310,8 @@ every query.
 | `finding:update` | — | ✓ | ✓ | ✓ |
 | `override:read` | ✓ | ✓ | ✓ | ✓ |
 | `override:manage` | — | ✓ | ✓ | ✓ |
+| `policy_report:read` | ✓ | ✓ | ✓ | ✓ |
+| `policy_report:write` | — | — | ✓ | ✓ |
 | `receipt:read` | ✓ | ✓ | ✓ | ✓ |
 | `repository:manage` | — | — | ✓ | ✓ |
 | `dashboard:read` | ✓ | ✓ | ✓ | ✓ |
@@ -399,6 +401,9 @@ without limit.
 | `POST` | `/api/v1/tenants/{tenant}/overrides/{id}/revoke` | `override:manage` |
 | `GET` | `/api/v1/tenants/{tenant}/receipts/{job_id}` | `receipt:read` |
 | `GET` | `/api/v1/tenants/{tenant}/receipts/{job_id}/verify` | `receipt:read` |
+| `POST` | `/api/v1/tenants/{tenant}/policy-reports/ingest` | `policy_report:write` |
+| `GET` | `/api/v1/tenants/{tenant}/policy-reports` | `policy_report:read` |
+| `GET` | `/api/v1/tenants/{tenant}/policy-reports/{report_id}` | `policy_report:read` |
 | `GET` | `/api/v1/tenants/{tenant}/scans/{job_id}/artifacts` | `receipt:read` |
 | `POST` | `/api/v1/tenants/{tenant}/scans/{job_id}/artifacts?kind=sbom` | `scan:create` |
 | `GET` | `/api/v1/tenants/{tenant}/artifacts/{artifact_id}` | `receipt:read` |
@@ -412,8 +417,8 @@ exactly one of `source_path` or `clone_url`. Scan submission accepts an optional
 ### Pagination
 
 Every collection endpoint — repositories, members, scans, findings,
-overrides, and a scan's artifacts — accepts `limit` (1–200, default `50`) and
-`offset` (default `0`) and returns the same envelope:
+overrides, policy reports, and a scan's artifacts — accepts `limit` (1–200,
+default `50`) and `offset` (default `0`) and returns the same envelope:
 
 ```json
 {
@@ -504,8 +509,16 @@ from findings rather than trusted.
 - model usage and drift across recorded evidence, including policy versions;
 - overrides expiring within seven days;
 - evidence verification counts and LLM invocation counts;
+- forwarded Kyverno PolicyReport counts, per-namespace summaries, and up to 20
+  open policy violations (raw reports remain the historical evidence);
 - for administrators, the tenant member list with add, role-change, and remove
   forms.
+
+PolicyReports are ingested by `scripts/forward_policy_reports.py`, which
+sanitizes and batches Kyverno report JSON before POSTing it to the tenant-scoped
+ingest endpoint. See
+[`phase5-kubernetes.md`](phase5-kubernetes.md#policyreport-forwarding-to-the-dashboard)
+for the forwarder workflow.
 
 The JSON equivalent is `GET /api/v1/tenants/{tenant}/dashboard`. Risk reflects
 the latest scan per repository; older scans remain available as history through

@@ -144,6 +144,8 @@ jobs:
           output: trivy-config.sarif
           exit-code: "0"
           skip-setup-trivy: "true"
+          # Intentional negative fixtures for the Kyverno admission tests.
+          skip-dirs: deploy/kyverno/tests/resources
 
       - name: Enforce CRITICAL image findings
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
@@ -166,27 +168,38 @@ jobs:
           exit-code: "0"
           skip-setup-trivy: "true"
 
+      - name: Filter Trivy SARIF for code scanning
+        if: always()
+        run: |
+          set -euo pipefail
+          for name in image config; do
+            if [ -f "trivy-${name}.sarif" ]; then
+              python3 scripts/filter_sarif.py \
+                "trivy-${name}.sarif" "trivy-${name}-code-scanning.sarif"
+            fi
+          done
+
       - name: Upload image SARIF to GitHub code scanning
         if: >-
           always() &&
-          hashFiles('trivy-image.sarif') != '' &&
+          hashFiles('trivy-image-code-scanning.sarif') != '' &&
           (github.event_name != 'pull_request' ||
           github.event.pull_request.head.repo.full_name == github.repository)
         uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
-          sarif_file: trivy-image.sarif
+          sarif_file: trivy-image-code-scanning.sarif
           category: trivy-service-image
           wait-for-processing: false
 
       - name: Upload configuration SARIF to GitHub code scanning
         if: >-
           always() &&
-          hashFiles('trivy-config.sarif') != '' &&
+          hashFiles('trivy-config-code-scanning.sarif') != '' &&
           (github.event_name != 'pull_request' ||
           github.event.pull_request.head.repo.full_name == github.repository)
         uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
-          sarif_file: trivy-config.sarif
+          sarif_file: trivy-config-code-scanning.sarif
           category: trivy-container-config
           wait-for-processing: false
 
@@ -274,6 +287,8 @@ jobs:
             kustomize build "deploy/kubernetes/overlays/$environment" \
               > "/tmp/aida-$environment.yaml"
             kubeconform -strict -summary -kubernetes-version 1.31.0 \
+              -schema-location default \
+              -schema-location "https://raw.githubusercontent.com/datreeio/CRDs-catalog/b7e2015f4fc9d36f1bce381da7ab937f0a6e68f0/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
               "/tmp/aida-$environment.yaml"
           done
 
@@ -296,6 +311,15 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv and locked dependencies
+        run: |
+          python -m pip install uv==0.9.29
+          uv sync --no-dev --locked
 
       - name: Resolve lowercase GHCR image name
         run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
@@ -380,6 +404,29 @@ jobs:
           version: v0.70.0
           exit-code: "0"
 
+      - name: Create container image security receipt
+        run: |
+          uv run --locked python -m security_py.receipts.image create \
+            --commit-sha "$GITHUB_SHA" \
+            --image-ref "$IMAGE_REF" \
+            --workflow-ref "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --run-id "$GITHUB_RUN_ID" \
+            --sbom service-image-sbom.cdx.json \
+            --provenance service-image-provenance.json \
+            --trivy-version 0.70.0 \
+            --platform linux/amd64 \
+            --output service-image-receipt.json
+
+      - name: Verify container image security receipt
+        run: |
+          uv run --locked python -m security_py.receipts.image verify \
+            --receipt service-image-receipt.json \
+            --sbom service-image-sbom.cdx.json \
+            --provenance service-image-provenance.json \
+            --commit-sha "$GITHUB_SHA" \
+            --image-ref "$IMAGE_REF" \
+            --workflow-ref "https://github.com/${GITHUB_WORKFLOW_REF}"
+
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
@@ -393,6 +440,9 @@ jobs:
             --predicate service-image-sbom.cdx.json "$IMAGE_REF"
           cosign attest --yes --type slsaprovenance \
             --predicate service-image-provenance.json "$IMAGE_REF"
+          cosign attest --yes \
+            --type https://ai-devsecops.dev/attestations/security-receipt/v1 \
+            --predicate service-image-receipt.json "$IMAGE_REF"
 
       - name: Verify the signature and attestations
         run: |
@@ -411,6 +461,11 @@ jobs:
             --certificate-identity "$identity" \
             --certificate-oidc-issuer "$issuer" \
             "$IMAGE_REF"
+          cosign verify-attestation \
+            --type https://ai-devsecops.dev/attestations/security-receipt/v1 \
+            --certificate-identity "$identity" \
+            --certificate-oidc-issuer "$issuer" \
+            "$IMAGE_REF"
 
       - name: Upload signed image evidence
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -421,6 +476,7 @@ jobs:
             service-image-build-metadata.json
             service-image-provenance.json
             service-image-sbom.cdx.json
+            service-image-receipt.json
           if-no-files-found: error
           retention-days: 30
 
@@ -517,15 +573,21 @@ jobs:
           # Intentional negative fixtures for the Kyverno admission tests.
           skip-dirs: deploy/kyverno/tests/resources
 
+      - name: Filter Trivy SARIF for code scanning
+        if: always() && hashFiles('trivy-results.sarif') != ''
+        run: |
+          python3 scripts/filter_sarif.py \
+            trivy-results.sarif trivy-results-code-scanning.sarif
+
       - name: Upload Trivy SARIF to GitHub code scanning
         if: >-
           always() &&
-          hashFiles('trivy-results.sarif') != '' &&
+          hashFiles('trivy-results-code-scanning.sarif') != '' &&
           (github.event_name != 'pull_request' ||
           github.event.pull_request.head.repo.full_name == github.repository)
         uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
-          sarif_file: trivy-results.sarif
+          sarif_file: trivy-results-code-scanning.sarif
           category: trivy-supply-chain
           wait-for-processing: false
 
@@ -736,6 +798,7 @@ jobs:
             release/image/service-image-reference.txt
             release/image/service-image-provenance.json
             release/image/service-image-sbom.cdx.json
+            release/image/service-image-receipt.json
             release/sarif/custom/security-results.sarif
             release/sarif/trivy/trivy-results.sarif
           )
@@ -744,5 +807,5 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
               --title "$GITHUB_REF_NAME" \
-              --notes "Security evidence: signed digest-pinned container image, CycloneDX SBOM, SLSA provenance, custom scanner SARIF, Trivy SARIF, and verified digest-backed security receipt."
+              --notes "Security evidence: signed digest-pinned container image, CycloneDX SBOM, SLSA provenance, image security receipt, custom scanner SARIF, Trivy SARIF, and verified digest-backed security receipt."
           fi

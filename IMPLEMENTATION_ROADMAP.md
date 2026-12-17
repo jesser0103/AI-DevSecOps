@@ -377,14 +377,33 @@ receipts and database for historical evidence.
   after validation, blocked in production.
 - A signed and policy-compliant image deploys successfully.
 
+### Implementation status
+
+Phase 5 is implemented under `deploy/`, with deployment evidence recorded in
+[`docs/phase5-acceptance.md`](docs/phase5-acceptance.md), image signing and
+receipt details in [`docs/phase5-supply-chain.md`](docs/phase5-supply-chain.md),
+and Kubernetes, Kyverno, managed-secret, backup, ingress, and PolicyReport
+details in [`docs/phase5-kubernetes.md`](docs/phase5-kubernetes.md). The image
+publish workflow is gated on all CI jobs and produces keyless Cosign
+signatures, a CycloneDX SBOM, BuildKit provenance, and a digest-backed image
+security receipt; Kyverno enforces the namespace-scoped digest, signature,
+attestation, pod-security, and workload-baseline rules in production after an
+audit period. Production uses External Secrets Operator with a managed
+`ClusterSecretStore`, external PostgreSQL and S3, provider-managed backups,
+HSTS/TLS ingress hardening, and restricted egress; development and staging ship
+an in-cluster PostgreSQL backup CronJob/PVC. Kyverno enforcement of the new
+image receipt attestation is staged for the next signed `main` digest pin, and
+production ingress hosts, egress CIDRs, and the `ClusterSecretStore` remain
+explicit operator prerequisites.
+
 ## Suggested Repository Layout
 
 ```text
 .github/workflows/              # CI, scheduled scan, release/provenance
 deploy/
-  compose/                       # Local shared-service stack
-  helm/ai-devsecops/             # Kubernetes package
-  kyverno/                       # Audit and enforce policies
+  kubernetes/                   # Kustomize base, overlays, and data components
+  kyverno/                      # Audit and enforce policies plus CLI tests
+  argocd/                       # AppProject and Applications
 docs/
   threat-model.md
   security-receipts.md

@@ -15,19 +15,24 @@ and verification commands are in
 |---|---|---|
 | Kubernetes base | `deploy/kubernetes/base` | API, worker, migration Job, Services, hardened pod settings, and default-deny network policies |
 | Environment overlays | `deploy/kubernetes/overlays/{dev,staging,production}` | Namespace, replica count, ingress, sizing, topology spread, and environment configuration |
-| In-cluster data | `deploy/kubernetes/components/postgres`, `object-store` | Development and staging PostgreSQL and S3-compatible artifact storage |
+| In-cluster data | `deploy/kubernetes/components/postgres`, `object-store` | Development and staging PostgreSQL (with nightly backups) and S3-compatible artifact storage |
+| Managed secrets | `deploy/kubernetes/components/external-secrets` | Production `ExternalSecret` wired to the cluster's managed `ClusterSecretStore` |
 | Argo CD | `deploy/argocd` | AppProject and Applications with automated non-production sync |
 | Kyverno | `deploy/kyverno` | CEL policies for image provenance, digest pinning, pod security, and workload baseline; audit and enforce overlays |
-| Policy tests | `deploy/kyverno/tests` | Compliant, unsigned, wrong-identity, mutable-tag, privileged, privileged-init, and migration fixtures |
+| Policy tests | `deploy/kyverno/tests` | Compliant, unsigned, wrong-identity, mutable-tag, privileged, privileged-init, migration, and unlabeled fixtures (24 expectations) |
+| PolicyReports | `scripts/forward_policy_reports.py` | Sanitized forwarding of Kyverno PolicyReports into the tenant-scoped dashboard API |
 | CI validation | `.github/workflows/ci.yml` `manifests` job | Kustomize build, structural policy checks, kubeconform, and Kyverno tests |
+| Code scanning | `scripts/filter_sarif.py` | Uploads HIGH/CRITICAL Trivy results to code scanning while keeping full SARIF artifacts |
 
 Development and staging use an in-cluster PostgreSQL StatefulSet and a
 single-replica S3-compatible object store. The object store is
 [VersityGW](https://github.com/versity/versitygw) with a POSIX backend; it gives
 the API and worker shared artifact storage without a ReadWriteMany volume.
-Production has no in-cluster database or object store: it expects a managed
-PostgreSQL endpoint and an S3-compatible bucket, with credentials supplied by
-the secret bootstrap or an instance/workload identity.
+Development and staging also ship a nightly PostgreSQL backup CronJob that
+writes verified custom-format dumps to a dedicated PVC. Production has no
+in-cluster database, object store, or backup CronJob: it expects a managed
+PostgreSQL endpoint and an S3-compatible bucket, credentials from a managed
+secret store, and provider-managed database backups.
 
 MinIO was the original staging choice, but its public images now require
 registry authentication. VersityGW is a maintained, S3-compatible drop-in for
@@ -58,6 +63,13 @@ The Kyverno image policy requires:
   repository;
 - a `sha256` digest on the image reference.
 
+The publish workflow also creates, verifies, and Cosign-attests an image
+security receipt (`https://ai-devsecops.dev/attestations/security-receipt/v1`)
+as described in [`phase5-supply-chain.md`](phase5-supply-chain.md). The pinned
+digest above was published before the receipt attestation step was wired into
+CI, so Kyverno requires the receipt attestation only after the next `main`
+publication is pinned in the overlays and policy fixtures.
+
 ## Prerequisites
 
 A cluster running Kubernetes 1.31 or newer needs:
@@ -68,12 +80,19 @@ A cluster running Kubernetes 1.31 or newer needs:
    `ClusterPolicy` resources, so this repository uses `ValidatingPolicy` and
    `ImageValidatingPolicy`.
 3. An ingress controller. The manifests assume the `ingress-nginx` namespace
-   and a TLS secret per environment.
-4. A default StorageClass for the development/staging PostgreSQL and object
-   store PVCs.
+   and a TLS secret per environment. The Ingresses force HTTPS redirects,
+   enable HSTS with a one-year max-age, bound body size and proxy timeouts, and
+   pin the `nginx` IngressClass. Configure the controller itself to offer TLS
+   1.2 and 1.3 only; the TLS certificate/secret lifecycle remains an operator
+   prerequisite.
+4. A default StorageClass for the development/staging PostgreSQL, object
+   store, and backup PVCs.
 5. A Prometheus-compatible scraper in the `monitoring` namespace if you want the
    policy-allowed metrics scrape path. API metrics require the generated
    `SECURITY_SERVICE_METRICS_TOKEN`.
+6. For production, External Secrets Operator (with the
+   `external-secrets.io/v1` CRDs) and a `ClusterSecretStore` named `aida-secrets`
+   backed by the organization's managed secret store.
 
 The ingress hosts are placeholders:
 
@@ -82,14 +101,41 @@ The ingress hosts are placeholders:
 | staging | `aida-staging.example.com` | `aida-staging-tls` |
 | production | `aida.example.com` | `aida-production-tls` |
 
-Change them before deploying to a real cluster. The API NetworkPolicy only
-admits ingress from the `ingress-nginx` and `monitoring` namespaces; patch the
+Replace the placeholder hosts with the real DNS names and provision the TLS
+secrets before deploying to a real cluster. The API NetworkPolicy only admits
+ingress from the `ingress-nginx` and `monitoring` namespaces; patch the
 namespace labels if your controller or scraper uses different names.
 
 ## Secrets
 
-Do not commit Kubernetes Secrets. The bootstrap script creates them from
-environment variables or generated values:
+Do not commit Kubernetes Secrets. The manifests contain no plaintext `Secret`
+objects; `scripts/validate_manifests.py` fails if one is added.
+
+### Production: managed secret store
+
+The production overlay includes `deploy/kubernetes/components/external-secrets`.
+It declares one `ExternalSecret` named `aida-service-secrets` in
+`ai-devsecops-prod` that syncs every hour from the cluster-scoped
+`ClusterSecretStore` `aida-secrets`:
+
+| Kubernetes Secret key | Remote key in the managed store |
+|---|---|
+| `SECURITY_SERVICE_DATABASE_URL` | `ai-devsecops/production/database-url` |
+| `SECURITY_SERVICE_JWT_SECRET` | `ai-devsecops/production/jwt-secret` |
+| `SECURITY_SERVICE_METRICS_TOKEN` | `ai-devsecops/production/metrics-token` |
+
+Create the managed secret values and the `ClusterSecretStore` before syncing
+`aida-production`; External Secrets Operator owns the resulting Secret and
+refreshes it when the managed values rotate. Restart the Deployments after a
+rotation if the process reads environment variables only at startup. If
+production uses static S3 credentials, add `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` mappings to the `ExternalSecret`; prefer IRSA or
+workload identity where the cluster supports it.
+
+### Development, staging, and fallback bootstrap
+
+The bootstrap script creates the same secrets from environment variables or
+generated values:
 
 ```bash
 # Development or staging: create a PostgreSQL password and the service secret.
@@ -97,6 +143,11 @@ AIDA_NAMESPACE=ai-devsecops-staging \
 AIDA_ENVIRONMENT=staging \
 ./deploy/kubernetes/bootstrap-secrets.sh
 ```
+
+It is an idempotent manual fallback for environments without External Secrets
+Operator and for initial bootstrap. A production fallback works the same way,
+but do not use it alongside the `ExternalSecret` that owns
+`aida-service-secrets`:
 
 ```bash
 # Production: use the managed database URL and secret-managed credentials.
@@ -129,7 +180,54 @@ AIDA_ADMIN_SUBJECT=demo-admin \
 
 Create the namespace before the secret script runs. The overlays own the
 namespace, so the safest order is to apply the namespace manifest, create the
-secrets, and then let Argo CD adopt the namespace on its first sync.
+secrets, and then let Argo CD adopt the namespace on its first sync. For
+production with External Secrets Operator, create the managed secrets and the
+`ClusterSecretStore` instead; the `ExternalSecret` is applied by Argo CD in
+wave `-2`, before the migration Job.
+
+## PostgreSQL backups
+
+Development and staging include a backup CronJob and PVC in
+`deploy/kubernetes/components/postgres`:
+
+- `aida-postgres-backup` runs nightly at `02:17 UTC` with
+  `concurrencyPolicy: Forbid`, a bounded deadline, and `backoffLimit: 2`;
+- it runs `pg_dump -Fc`, verifies the archive with `pg_restore --list`, and
+  writes to `/backups` on the `aida-postgres-backups` ReadWriteOnce PVC;
+- archives older than `BACKUP_RETENTION_DAYS` (default `7`) are pruned;
+- the pod runs as UID/GID `999` with a read-only root filesystem, dropped
+  capabilities, no service-account token, and reads the database password from
+  `aida-postgres-secrets`;
+- the backup pod carries `app.kubernetes.io/part-of: ai-devsecops`, so the
+  application egress and PostgreSQL ingress policies cover it without opening a
+  separate network path.
+
+Trigger and inspect a backup:
+
+```bash
+kubectl create job --from=cronjob/aida-postgres-backup \
+  -n ai-devsecops-staging aida-postgres-backup-manual
+kubectl logs -n ai-devsecops-staging job/aida-postgres-backup-manual
+kubectl get pvc aida-postgres-backups -n ai-devsecops-staging
+```
+
+Restore procedure (test it before relying on the backup):
+
+1. Scale `aida-api` and `aida-worker` to zero in the target environment.
+2. Start a temporary `postgres:16-alpine` pod that mounts the
+   `aida-postgres-backups` PVC and `aida-postgres-secrets`, for example with
+   `kubectl run` overriding the command to `sleep 3600`.
+3. Inspect archives with
+   `pg_restore --list /backups/aida-<timestamp>.dump`, then restore into the
+   existing database (or a fresh database first for validation) with
+   `pg_restore --clean --if-exists -h aida-postgres -U "$POSTGRES_USER" -d "$POSTGRES_DB" /backups/aida-<timestamp>.dump`.
+4. Restart the API/worker deployments and verify `/readyz` plus a known
+   finding or scan record.
+
+Production does not ship the CronJob or PVC. Use the managed PostgreSQL
+provider's automated backups and point-in-time recovery, document the RPO/RTO,
+and run a restore drill before production acceptance. The overlay validator
+fails if either in-cluster backup resource appears in production.
 
 ## Deploy with Argo CD
 
@@ -167,8 +265,9 @@ AIDA_NAMESPACE=ai-devsecops-staging AIDA_BOOTSTRAP_TENANT=1 \
 
 Resources are ordered with Argo CD sync waves: the Namespace is applied first
 (wave -3), then the service account, data Services, in-cluster PostgreSQL,
-object store, and network policies (wave -2), then the migration Job
-(wave -1), and finally the runtime ConfigMap, application Services, API,
+backup CronJob/PVC (development and staging) or managed-store `ExternalSecret`
+(production), object store, and network policies (wave -2), then the migration
+Job (wave -1), and finally the runtime ConfigMap, application Services, API,
 worker, ingress, and disruption budget (wave 0). Argo waits for each wave to
 become healthy, so a fresh staging install does not race the database. The
 migration Job is a normal sync resource with `Force=true,Replace=true`, which
@@ -177,7 +276,8 @@ it has no TTL, so the completed Job remains as the deployment record. It reads
 only the out-of-band `aida-service-secrets` Secret because the runtime
 ConfigMap is applied in wave 0. The object-store bucket initializer is a
 `PostSync` hook; it waits for the object store and recreates the bucket if
-needed.
+needed. In production, the `ExternalSecret` must sync before wave -1 or the
+migration Job and API pods cannot start.
 
 ## Staging acceptance
 
@@ -189,13 +289,19 @@ workload:
 2. `kubectl get deployment -n ai-devsecops-staging` shows `aida-api` and
    `aida-worker` available, and `kubectl get pods -n ai-devsecops-staging`
    shows every pod `Running` and `Ready`.
-3. The `aida-good` fixture is admitted and all four policies report `pass` for
+3. `kubectl get cronjob,pvc -n ai-devsecops-staging` shows
+   `aida-postgres-backup` and `aida-postgres-backups`; a manual Job completes
+   and leaves a non-empty archive on the PVC.
+4. The `aida-good` fixture is admitted and all four policies report `pass` for
    it.
-4. The unsigned, wrong-identity, mutable-tag, privileged, and privileged-init
-   fixtures are admitted in staging, and their PolicyReports contain failures
-   for the expected policies.
-5. After applying the enforce overlay, the same fixtures are rejected in
-   `ai-devsecops-prod`, while the signed `aida-good` fixture is admitted.
+5. The unsigned, wrong-identity, mutable-tag, privileged, privileged-init, and
+   unlabeled fixtures are admitted in staging, and their PolicyReports contain
+   failures for the expected policies. The unlabeled negative fixture proves
+   dropping the `app.kubernetes.io/part-of` label does not bypass any policy.
+6. Forward a staging PolicyReport with `scripts/forward_policy_reports.py` and
+   confirm the sanitized result appears in the tenant dashboard.
+7. After applying the enforce overlay, the same violating fixtures are rejected
+   in `ai-devsecops-prod`, while the signed `aida-good` fixture is admitted.
 
 Record the policy names, fixture resources, digest, and report results with the
 release evidence. A worked run from a disposable cluster is recorded in
@@ -209,6 +315,13 @@ The audit overlay installs the four policies against
 reported and verification errors do not block admission. The enforce overlay
 targets only `ai-devsecops-prod`, uses `validationActions: [Deny]`, and sets
 `failurePolicy: Fail` so production fails closed.
+
+Policies match namespaces with a CEL `matchConditions` expression and do not
+use an `objectSelector` or other workload-label selector. A pod cannot bypass
+validation by dropping `app.kubernetes.io/part-of` or changing its labels. The
+digest-pinned image-reference policy allows only the signed
+`ghcr.io/jesser0103/ai-devsecops` service image and the explicitly approved
+PostgreSQL and VersityGW base images.
 
 Review the audit reports:
 
@@ -227,6 +340,8 @@ kubectl apply -f deploy/kyverno/tests/resources/unsigned.yaml
 kubectl apply -f deploy/kyverno/tests/resources/mutable-tag.yaml
 kubectl apply -f deploy/kyverno/tests/resources/privileged.yaml
 kubectl apply -f deploy/kyverno/tests/resources/privileged-init.yaml
+kubectl apply -f deploy/kyverno/tests/resources/unlabeled.yaml
+kubectl apply -f deploy/kyverno/tests/resources/unlabeled-good.yaml
 ```
 
 In staging, the violating pods are admitted because the policies are in Audit
@@ -235,7 +350,12 @@ signed digest and passes all four policies. The `wrong-identity.yaml` fixture is
 signed by the old feature-branch workflow, so it fails the keyless identity
 check. The `unsigned.yaml` fixture uses an unsigned tag. The `privileged.yaml`
 fixture omits the restricted security settings and requests `SYS_ADMIN`.
-`privileged-init.yaml` hides the same violations in an init container.
+`privileged-init.yaml` hides the same violations in an init container. The
+`unlabeled.yaml` fixture omits the ownership and part-of labels and is still
+evaluated and failed by the namespace-scoped policies; `unlabeled-good.yaml`
+uses the approved digest and passes image provenance, image reference, and pod
+security, and fails only the workload-baseline label requirement. The Kyverno
+CLI test suite has 24 expected results across these fixtures and both modes.
 
 After the reports are reviewed and the staging acceptance check has passed,
 promote the same rules to production:
@@ -263,6 +383,8 @@ Expected admission failures:
 | `mutable-tag.yaml` | digest-pinned image reference and digest verification |
 | `privileged.yaml` | restricted pod security |
 | `privileged-init.yaml` | restricted pod security (init container) |
+| `unlabeled.yaml` | digest-pinned image reference, restricted pod security, and workload baseline |
+| `unlabeled-good.yaml` | workload baseline (missing owner/data-classification labels) |
 | `good.yaml` | admits successfully |
 
 The production namespace also sets
@@ -271,6 +393,49 @@ defense in depth alongside Pod Security Admission. Development and staging set
 only the `audit` and `warn` Pod Security labels so a violating fixture can be
 admitted and reported instead of being stopped before Kyverno evaluates it.
 
+## PolicyReport forwarding to the dashboard
+
+Kyverno PolicyReports remain the raw admission evidence. To make them visible
+in the service dashboard, forward them into the tenant-scoped API:
+
+```bash
+kubectl get policyreport -n ai-devsecops-staging -o json \
+  | python scripts/forward_policy_reports.py \
+      --api-url http://127.0.0.1:8080 \
+      --tenant demo \
+      --namespace ai-devsecops-staging \
+      --token "$AIDA_API_TOKEN"
+
+# Validate normalization without sending anything.
+kubectl get policyreport -n ai-devsecops-staging -o json \
+  | python scripts/forward_policy_reports.py --tenant demo \
+      --namespace ai-devsecops-staging --dry-run
+```
+
+The forwarder accepts PolicyReport, ClusterPolicyReport, bare lists, or
+Kubernetes `List` JSON from stdin or files. It:
+
+- validates report names, namespaces, policy/rule names, result values, and
+  bounded lengths; drops raw report metadata, labels, and rule properties;
+- strips control characters, collapses whitespace, caps messages at 2,000
+  characters, and caps 500 results per report;
+- deduplicates reports by kind/namespace/name, optionally filters by
+  `--namespace`, and batches up to 100 reports per request;
+- posts to `/api/v1/tenants/{tenant}/policy-reports/ingest` with a bearer token
+  requiring `POLICY_REPORT_WRITE` (reads require `POLICY_REPORT_READ`), and
+  prints a JSON summary with loaded/forwarded/created/updated/unchanged/skipped
+  counts;
+- fails non-zero on API errors, HTTP failures, or invalid input. `--timeout`
+  bounds each request; reruns are idempotent upserts.
+
+The service stores normalized reports in PostgreSQL, exposes
+`GET /api/v1/tenants/{tenant}/policy-reports` and
+`GET /api/v1/tenants/{tenant}/policy-reports/{report_id}`, and adds policy
+report counts, namespaces, and up to 20 open violations to the dashboard
+response/template. Keep the raw PolicyReports and your signed receipts as the
+historical system of record; forwarding is a dashboard convenience and preserves
+the audit trail.
+
 ## CI validation
 
 The `manifests` job runs on every pull request and on `main`:
@@ -278,34 +443,55 @@ The `manifests` job runs on every pull request and on `main`:
 1. `kustomize build` for all three Kubernetes overlays, both Kyverno overlays,
    and the Argo CD kustomization;
 2. `scripts/validate_manifests.py`, which enforces digest pinning, pod
-   hardening, network policies, Kyverno action/namespace scoping, keyless
-   identity, attestation requirements, and manual production promotion;
+   hardening, backup CronJob/PVC contracts, ingress TLS/HSTS/timeout bounds,
+   network policies (including the metadata-address exclusion), namespace-only
+   Kyverno scoping with no `objectSelector`, keyless identity, attestation
+   requirements, production `ExternalSecret` wiring, no plaintext Secret
+   manifests, and manual production promotion;
 3. `kubeconform -strict` against Kubernetes 1.31 schemas for the workload
-   overlays;
-4. `kyverno test deploy/kyverno/tests --require-tests` for the policy fixtures.
-The `publish-image` job now depends on `manifests` in addition to the quality,
+   overlays, with the External Secrets CRD schema pinned to a CRDs-catalog
+   commit;
+4. `kyverno test deploy/kyverno/tests --require-tests` for the 24 policy
+   expectations.
+
+The `publish-image` job depends on `manifests` in addition to the quality,
 service, custom-scan, supply-chain, and container jobs. A manifest or policy
 regression cannot publish a new signed image.
+
+Trivy emits SARIF at all severities. `scripts/filter_sarif.py` writes a
+HIGH/CRITICAL-only copy for GitHub code scanning uploads, while the complete
+`trivy-image.sarif`, `trivy-config.sarif`, and `trivy-results.sarif` files stay
+attached as workflow artifacts and are fed into receipts unchanged.
 
 ## Operational notes
 
 - NetworkPolicy allows DNS, in-cluster PostgreSQL, the in-cluster object
-  store, and outbound `443`/`22` to public addresses. Production additionally
-  patches private `10.0.0.0/8` access for managed PostgreSQL and S3. Replace
-  those CIDRs with the actual endpoints; do not widen them without review.
+  store, and outbound `443`/`22` to public addresses, excluding private ranges
+  and the cloud metadata range `169.254.0.0/16`. Production additionally
+  patches `10.0.0.0/8` access for managed PostgreSQL (`5432`) and S3 (`443`).
+  Replace those placeholder CIDRs with the actual endpoint ranges; never widen
+  them to `0.0.0.0/0` and do not add ports beyond `5432` and `443` without
+  review. The validator enforces these bounds.
 - The API and worker run as UID/GID `65532`, with a read-only root filesystem,
   `RuntimeDefault` seccomp, all capabilities dropped, and no service-account
   token mounted.
 - `/tmp` is an `emptyDir`; the worker workspace and checkout volumes are
   `emptyDir` with size limits. The worker can clone repositories over the
   allowed egress paths.
-- Back up the staging PostgreSQL and object-store PVCs, or replace both
-  components with managed services, before treating staging as recoverable.
-  The object-store bucket initializer only creates the bucket; it does not
-  configure lifecycle, replication, or backups.
+- Development and staging run the nightly PostgreSQL backup CronJob described
+  above. It is on-cluster storage only: copy archives offsite, protect volume
+  encryption, and test restores before treating staging as recoverable. The
+  object-store bucket initializer only creates the bucket; it does not
+  configure lifecycle, replication, or backups. Production relies on managed
+  provider backups and PITR.
 - Rotate the JWT secret, database password, and object-store credentials
-  through the secret manager, then restart the Deployments. The bootstrap
-  script is intentionally conservative and does not rotate existing secrets.
+  through the managed secret store (production) or by rerunning the bootstrap
+  script with `AIDA_FORCE=1` during a maintenance window (development/staging),
+  then restart the Deployments. External Secrets Operator refreshes the Secret
+  from the managed store; the bootstrap script intentionally does not rotate
+  existing secrets.
 - The production S3 bucket must allow the service identity to read and write
   artifact keys. The database must be reachable from the cluster and must use
   TLS if it crosses an untrusted network.
+- Code scanning shows HIGH/CRITICAL Trivy results only; use the full SARIF
+  artifacts and receipts for lower-severity triage and historical evidence.

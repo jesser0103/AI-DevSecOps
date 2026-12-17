@@ -28,9 +28,6 @@ spec:
           - UPDATE
         resources:
           - pods
-    objectSelector:
-      matchLabels:
-        app.kubernetes.io/part-of: ai-devsecops
   matchConditions:
     - name: aida-environment
       expression: >-
@@ -42,7 +39,8 @@ spec:
           object.spec.?initContainers.orValue([]) +
           object.spec.?ephemeralContainers.orValue([])).all(c,
           c.image.matches(
-            '^ghcr\\.io/jesser0103/ai-devsecops@sha256:[a-f0-9]{64}$'))
+            '^(ghcr\\.io/jesser0103/ai-devsecops|postgres|versity/versitygw)(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$'))
       message: >-
-        Every service container image must come from
-        ghcr.io/jesser0103/ai-devsecops and must be pinned by sha256 digest.
+        Every container image in the service namespaces must come from an
+        approved repository and be pinned by sha256 digest. Mutable tags are
+        not accepted.

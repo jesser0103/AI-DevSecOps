@@ -181,15 +181,19 @@ argocd app sync aida-staging
 argocd app wait aida-staging --health
 ```
 
-Development and staging use in-cluster PostgreSQL and an S3-compatible object
-store. Production is a manual promotion from the reviewed staging manifests and
-uses external PostgreSQL and S3. Kyverno starts in audit mode for development
-and staging, then enforces the same rules in production only after the
-PolicyReports have been reviewed. Every overlay deploys the service by digest;
-CI validates the manifests, schemas, and policy fixtures before publishing a new
-signed image. See
+Development and staging use in-cluster PostgreSQL (with a nightly backup
+CronJob and PVC) and an S3-compatible object store. Production is a manual
+promotion from the reviewed staging manifests and uses external PostgreSQL and
+S3, managed secrets through External Secrets Operator, and provider-managed
+database backups. Kyverno starts in audit mode for development and staging,
+then enforces the same namespace-scoped rules in production only after the
+PolicyReports have been reviewed; PolicyReports can be forwarded to the tenant
+dashboard with `scripts/forward_policy_reports.py`. Every overlay deploys the
+service by digest; CI validates the manifests, schemas, and policy fixtures
+before publishing a new signed image. See
 [`docs/phase5-kubernetes.md`](docs/phase5-kubernetes.md) for prerequisites,
-secrets, the audit-to-enforce acceptance flow, and promotion steps, and
+secrets, backups, PolicyReport forwarding, the audit-to-enforce acceptance
+flow, and promotion steps, and
 [`docs/phase5-acceptance.md`](docs/phase5-acceptance.md) for a recorded
 disposable-cluster acceptance run.
 
@@ -570,22 +574,26 @@ python -m security_py.core.debugger app.py --explain
 The GitHub Actions workflow scans the repository and `uv.lock` with Trivy for
 vulnerabilities, secrets, licences, and misconfigurations, and audits the
 locked runtime graph with `pip-audit`. Trivy reports all severities and blocks
-HIGH or CRITICAL findings; its SARIF report is uploaded to Code Scanning and
-retained as a workflow artifact. Dependabot opens grouped weekly updates for
-both `uv` dependencies and GitHub Actions. The `manifests` job builds every
-Kustomize overlay, validates the deployment security contract, runs
-`kubeconform`, and executes the Kyverno policy tests. The package build runs only
-after quality, security, and manifest checks pass, then retains the wheel and
-source distribution as workflow artifacts. Pushes to `main` and version tags also
+HIGH or CRITICAL findings; code scanning receives a HIGH/CRITICAL-only filtered
+copy of each Trivy SARIF report, while the complete reports are retained as
+workflow artifacts. Dependabot opens grouped weekly updates for both `uv`
+dependencies and GitHub Actions. The `manifests` job builds every Kustomize
+overlay, validates the deployment security contract, runs `kubeconform`, and
+executes the Kyverno policy tests. The package build runs only after quality,
+security, and manifest checks pass, then retains the wheel and source
+distribution as workflow artifacts. Pushes to `main` and version tags also
 receive a CycloneDX SBOM, a digest-backed security receipt, and GitHub
-build/SBOM/receipt attestations; pull requests do not publish attestations. The
-receipt is verified against the built distributions and every report before
-attestation. Pushing a `v*` tag also creates a GitHub Release with the wheel,
-sdist, SARIF reports, SBOM, and receipt attached. See
+build/SBOM/receipt attestations; the container image is signed with keyless
+Cosign and receives its own SBOM, SLSA provenance, and image security receipt
+attestations. Pull requests do not publish attestations. The receipt is verified
+against the built distributions and every report before attestation. Pushing a
+`v*` tag also creates a GitHub Release with the wheel, sdist, SARIF reports,
+SBOM, and receipt attached. See
 [docs/security-receipts.md](docs/security-receipts.md) for the schema,
-verification workflow, and `gh attestation verify` examples, and
-[docs/threat-model.md](docs/threat-model.md) for the trust boundaries and
-residual risks.
+verification workflow, and `gh attestation verify` examples,
+[docs/phase5-supply-chain.md](docs/phase5-supply-chain.md) for image signing
+and verification, and [docs/threat-model.md](docs/threat-model.md) for the trust
+boundaries and residual risks.
 
 The active `Protect main` ruleset requires pull requests and passing `quality`,
 `custom-scan`, `supply-chain`, and `build` checks before changes can be merged.

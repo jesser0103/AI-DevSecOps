@@ -1,5 +1,16 @@
 """Supply-chain security receipt creation and verification."""
 
+from .image import (
+    ALLOWED_IMAGE_DECISIONS,
+    IMAGE_RECEIPT_PREDICATE_TYPE,
+    IMAGE_RECEIPT_SCHEMA_VERSION,
+    ImageReceiptError,
+    ImageReceiptVerificationResult,
+    compute_image_receipt_digest,
+    create_image_security_receipt,
+    load_and_verify_image_receipt,
+    verify_image_security_receipt,
+)
 from .receipt import (
     ALLOWED_DECISIONS,
     RECEIPT_SCHEMA_VERSION,
@@ -17,15 +28,24 @@ from .receipt import (
 
 __all__ = [
     "ALLOWED_DECISIONS",
+    "ALLOWED_IMAGE_DECISIONS",
+    "IMAGE_RECEIPT_PREDICATE_TYPE",
+    "IMAGE_RECEIPT_SCHEMA_VERSION",
     "RECEIPT_SCHEMA_VERSION",
+    "ImageReceiptError",
+    "ImageReceiptVerificationResult",
     "ReceiptVerificationError",
     "ReceiptVerificationResult",
+    "compute_image_receipt_digest",
     "compute_receipt_digest",
+    "create_image_security_receipt",
     "create_security_receipt",
     "derive_decision_from_sarif",
     "file_digest",
     "git_archive_digest",
+    "load_and_verify_image_receipt",
     "load_and_verify_receipt",
     "normalize_overrides",
+    "verify_image_security_receipt",
     "verify_security_receipt",
 ]

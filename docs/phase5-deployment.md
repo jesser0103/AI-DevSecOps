@@ -129,8 +129,10 @@ The `container` CI job:
 - validates the Compose file with `docker compose config`;
 - builds `docker/service.Dockerfile`;
 - verifies the `security-admin` and `security-worker` entrypoints;
-- scans Dockerfiles and Compose with Trivy and uploads SARIF to code scanning;
-- scans the image with Trivy and uploads SARIF to code scanning;
+- scans Dockerfiles and Compose with Trivy and uploads the HIGH/CRITICAL copy
+  of its SARIF to code scanning while retaining the full report artifact;
+- scans the image with Trivy and uploads the HIGH/CRITICAL copy of its SARIF to
+  code scanning while retaining the full report artifact;
 - fails on unresolved CRITICAL image findings;
 - generates and uploads a CycloneDX image SBOM;
 - starts the Compose stack, bootstraps a tenant, and runs the end-to-end smoke

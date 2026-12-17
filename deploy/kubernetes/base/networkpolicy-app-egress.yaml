@@ -57,8 +57,9 @@ spec:
         - protocol: TCP
           port: 4318
     # Git clones, OIDC discovery/JWKS, external S3, and optional external model
-    # endpoints. Private ranges are excluded so an in-cluster dependency must be
-    # allowed explicitly above or by an overlay.
+    # endpoints. Private ranges and the cloud metadata address are excluded so
+    # an in-cluster dependency must be allowed explicitly above or by an
+    # overlay.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -66,6 +67,7 @@ spec:
               - 10.0.0.0/8
               - 172.16.0.0/12
               - 192.168.0.0/16
+              - 169.254.0.0/16
       ports:
         - protocol: TCP
           port: 443
