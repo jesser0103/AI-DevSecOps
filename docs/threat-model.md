@@ -115,7 +115,7 @@ API / worker pods ──► PostgreSQL + S3 ◄── PolicyReport forwarder
 | T10 | Model substitution or corruption | Optional `scripts/model_verify.py` digest/canary check and local Ollama endpoint; scan evidence records model metadata or observed digest for drift. | Model verification is not mandatory in CI; local endpoint trust is operator-controlled. |
 | T11 | Local ledger tampering | Hash-chained scan records and provenance verification. | SQLite is local and not immutable; signed receipts and the PostgreSQL evidence store are the shared evidence. |
 | T12 | CI identity or token abuse | Least-privilege job permissions, `id-token` only in publish/attest/release jobs, trusted-ref conditions, branch protection, publish gated on all security jobs. | A compromised repository admin can change workflows; protect the default branch and review workflow changes. |
-| T13 | Unauthorized or tampered container image is deployed | Every overlay pins `sha256`; Kyverno verifies the keyless main-workflow identity, CycloneDX SBOM, SLSA provenance, and image digest; the image receipt attestation is produced and verified in CI. | The pinned image predates the new receipt requirement; Kyverno enforcement of the receipt attestation is enabled with the next signed `main` digest. |
+| T13 | Unauthorized or tampered container image is deployed | Every overlay pins `sha256`; Kyverno verifies the keyless main-workflow identity, CycloneDX SBOM, SLSA provenance, signed APPROVE image security receipt bound to the admitted digest, and image digest; the receipt is produced and verified in CI before attestation. | A compromised trusted workflow identity or branch-protection bypass could still sign a malicious image; protect the default branch and workflow files. |
 | T14 | Privileged or misconfigured pod bypasses admission | Kyverno CEL policies scoped to namespaces (no `objectSelector` label bypass), restricted security context and resource/probe checks, production Pod Security Admission `restricted`, audit first then deny/fail-closed enforce. | Kyverno webhook outage behavior is governed by `failurePolicy`; test policy changes in audit first. |
 | T15 | Tenant data crosses authorization boundaries | JWT/OIDC auth, tenant-scoped roles (`developer < reviewer < security_engineer < administrator`), RBAC on every route, last-administrator protection, CSRF-protected dashboard forms. | Misconfigured OIDC claims or stolen bearer tokens remain a risk; keep token lifetimes short. |
 | T16 | Scan jobs are lost, duplicated, or stuck | PostgreSQL queue with `FOR UPDATE SKIP LOCKED`, idempotency keys, visibility timeout and retry bounds, cooperative cancellation, worker restart recovery, pinned PostgreSQL in production. | Long external scans can still exceed configured timeouts. |
@@ -164,9 +164,9 @@ API / worker pods ──► PostgreSQL + S3 ◄── PolicyReport forwarder
 
 - The receipt self-digest is tamper-evident, not a signature. Prefer the GitHub
   or Cosign attestation of the receipt predicate for strong proof.
-- Kyverno enforcement of the image security receipt attestation is staged after
-  the next signed `main` publication; the current pinned digest already carries
-  SBOM and provenance attestations.
+- The pinned image and Kyverno policy enforce the image security receipt
+  attestation; any future image publication must include that attestation or
+  admission fails in production.
 - The taint engine is a single-file static approximation; inter-procedural,
   reflective, and dynamic behavior is not fully modeled.
 - The adversarial benchmark uses hand-authored synthetic fixtures and must not

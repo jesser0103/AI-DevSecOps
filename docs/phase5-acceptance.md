@@ -15,19 +15,23 @@ manifests. It complements the reproducible checks in
 | Kyverno | v1.20.0 |
 | Argo CD CRDs | v2.13.0 |
 
-The signed `main` image used for the acceptance run is
+The signed `main` image used for the original disposable-cluster acceptance
+run is
 `ghcr.io/jesser0103/ai-devsecops@sha256:ec7af68ba15f35e00f45437b3137e480596fcb28fbb3695d7d013f5aa9f877d1`.
-The merged `main` image
-`ghcr.io/jesser0103/ai-devsecops@sha256:f3c09ab700285305aee95097787d3d5e84c302b6206618033539da591f693c44`
+The current merged `main` image
+`ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31`
 was published by `main` CI run
-[`49782540125`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/49782540125)
-and is now pinned in the overlays and fixtures. It passed the same Kyverno
-policy tests and production admission checks. Registry access was restored
-before the production admission checks, so `good` and `wrong-identity` were
-evaluated against GHCR. The staging runtime replay used
-locally tagged copies of the service, PostgreSQL, and VersityGW images; the
-committed overlays remain digest-pinned. The local acceptance cluster ran the
-Kyverno v1.20.0 Docker Hub mirror images (`sourcemation/*:1.20.0`); those
+[`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828)
+and is now pinned in the overlays and fixtures. It carries the signed image
+security receipt attestation and is covered by the updated Kyverno tests and
+manifest validator. Its predecessor main pin
+`sha256:f3c09ab700285305aee95097787d3d5e84c302b6206618033539da591f693c44`
+passed the same live Kyverno policy tests and production admission checks.
+Registry access was restored before the production admission checks, so `good`
+and `wrong-identity` were evaluated against GHCR. The staging runtime replay
+used locally tagged copies of the service, PostgreSQL, and VersityGW images;
+the committed overlays remain digest-pinned. The local acceptance cluster ran
+the Kyverno v1.20.0 Docker Hub mirror images (`sourcemation/*:1.20.0`); those
 mirror images lacked a CA bundle and pointed `HOME` at read-only `/nonexistent`,
 so the disposable controllers were given the node CA bundle and a writable
 sigstore cache path. No repository manifest was changed.
@@ -44,8 +48,9 @@ sigstore cache path. No repository manifest was changed.
   resources in `dev`, 22/22 in `staging`, and 16/16 in `production`.
 - `kyverno test deploy/kyverno/tests --require-tests`: 24/24 expectations across
   the original six fixtures plus the `unlabeled` and `unlabeled-good` fixtures
-  and the migration fixture. The label-bypass removal checks passed locally
-  with an isolated `DOCKER_CONFIG`; the two new fixtures prove dropping
+  and the migration fixture, including the signed image security receipt
+  attestation on the pinned digest. The label-bypass removal checks passed
+  locally with an isolated `DOCKER_CONFIG`; the two new fixtures prove dropping
   `app.kubernetes.io/part-of` or other labels no longer skips any policy.
   `wrong-identity` fails verification because its keyless certificate SAN is
   `https://github.com/jesser0103/AI-DevSecOps/.github/workflows/ci.yml@refs/heads/phase5/containerize`
@@ -152,8 +157,12 @@ with `kubectl` in the same order and proved the dependency chain.
 ## Pinned main image
 
 - The merged `main` image
-  `ghcr.io/jesser0103/ai-devsecops@sha256:f3c09ab700285305aee95097787d3d5e84c302b6206618033539da591f693c44`
+  `ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31`
   is pinned in the three overlays and the positive fixtures.
+- The image was published by CI run
+  [`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828),
+  which signed the digest and attested the CycloneDX SBOM, BuildKit
+  provenance, and image security receipt, then verified all four records.
 - A live Argo CD sync was not performed in the disposable cluster because the
   cluster did not run Argo CD controllers. The wave ordering was replayed
   directly with `kubectl` in the same order.
@@ -166,9 +175,12 @@ five-layer scanner or the Phase 3 receipts:
 - **Image security receipt**: `security_py.receipts.image` creates and verifies
   a receipt binding the commit, digest, platform, workflow identity, run ID,
   SBOM digest, provenance digest, and `APPROVE` decision. The publish job
-  creates and verifies it before Cosign attests it. The pinned `main` digest
-  above predates this step, so the Kyverno receipt-attestation requirement is
-  staged for the next `main` publication and its follow-up digest pin.
+  creates and verifies it before Cosign attests it. Main CI run
+  [`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828)
+  published the receipt-bearing digest now pinned above, and Kyverno's
+  `image-provenance` policy verifies and enforces the receipt schema, decision,
+  digest binding, workflow builder, and CycloneDX evidence alongside the SBOM
+  and provenance attestations.
 - **Kyverno scoping**: the four policies no longer use an `objectSelector`
   label match. They match the service namespaces with one CEL
   `matchConditions` entry. The `unlabeled` and `unlabeled-good` fixtures are
@@ -196,8 +208,10 @@ five-layer scanner or the Phase 3 receipts:
   ranges that must be replaced with real endpoint CIDRs before deployment.
 - **Code-scanning hygiene**: `scripts/filter_sarif.py` uploads HIGH/CRITICAL
   copies of Trivy SARIF results to code scanning while the complete reports
-  remain workflow artifacts. Existing open code-scanning alerts are expected to
-  close or remain triaged after the filtered uploads run on `main`.
+  remain workflow artifacts. The filtered uploads landed on `main` in run
+  [`50043722828`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50043722828),
+  reducing open code-scanning alerts from 544 to 86 container-image alerts;
+  remaining alerts are triaged separately from the deployment controls.
 
 Live validation of the new ExternalSecret sync, backup Job execution, ingress
 annotations, and PolicyReport forwarding against a disposable cluster remains
