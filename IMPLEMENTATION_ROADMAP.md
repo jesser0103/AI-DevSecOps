@@ -396,6 +396,294 @@ pinned main image carries and is admitted against the signed image security
 receipt; production ingress hosts, egress CIDRs, and the
 `ClusterSecretStore` remain explicit operator prerequisites.
 
+## Phase 6 — Production Readiness and Day-2 Operations
+
+**Goal:** Make the Phase 5 deployment operable after initial rollout: forward
+policy evidence automatically, detect and alert on drift and failure, gate
+promotion with checked evidence, prove backup/restore and retention paths, and
+document safe scale limits—without making `aida-production` auto-synced.
+
+### Why this phase
+
+Phase 5 proves how to build, sign, attest, deploy, and admit the service. The
+remaining operational gaps are already recorded in the phase documentation:
+
+- `scripts/forward_policy_reports.py` is run manually; there is no scheduled
+  in-cluster forwarder, failure alert, or credential-rotation flow.
+- Development and staging PostgreSQL backups stay on a cluster PVC; offsite
+  copies, restore drills, and encryption-key ownership are operator
+  responsibilities.
+- Artifact retention is an explicit, destructive operator action with no
+  schedule or guardrail.
+- Prometheus and Grafana are a local stack with no repository-owned alert
+  rules, runbooks, or tested delivery path.
+- Argo CD promotion is reviewed and manual for production, but there is no
+  automated digest-bump PR, promotion evidence check, or rollback drill.
+- Production ingress hosts/TLS, egress CIDRs, `ClusterSecretStore`, and
+  provider-managed backups/RPO/RTO remain real infrastructure prerequisites.
+
+Phase 6 closes the gaps that can be solved in this repository and keeps the
+ones that require a production operator explicit.
+
+### Design principles
+
+- Fix the documented operational gaps; do not add another scanner, LLM
+  reasoning path, evidence store, or dashboard product.
+- Keep raw Kyverno PolicyReports and signed receipts as the system of record.
+  Forwarded dashboard rows are an operational index, not portable proof.
+- Every runtime component is Kustomize-managed, digest-pinned, hardened
+  (non-root, read-only root filesystem where practical, dropped capabilities,
+  resource bounds, least-privilege RBAC), and covered by CI validation and
+  Kyverno tests.
+- No plaintext credentials in Git, CronJob arguments, logs, or metrics.
+  Runtime credentials come from the managed secret store in production or the
+  documented bootstrap flow in development/staging.
+- Acceptance is reproducible on disposable `kind` clusters plus CI. A
+  disposable-cluster pass proves the manifests and scripts, not that a real
+  production cluster has been provisioned.
+- Production and policy enforcement remain manually promoted after evidence
+  review and operator prerequisites are satisfied.
+
+### Planned touchpoints
+
+| Area | Planned repository changes |
+|---|---|
+| PolicyReport forwarding | `deploy/kubernetes/components/policy-report-forwarder/`, forwarder entrypoint, RBAC, NetworkPolicy, and CronJob manifests |
+| Promotion and drift | Post-publication digest-bump workflow, `scripts/check_policy_reports.py`, `scripts/check_production_readiness.py` |
+| Observability | `deploy/observability/` alert rules and scrape examples, `docs/phase6-operations.md` |
+| Backup, DR, and retention | Offsite backup, restore-drill, and opt-in retention components/scripts |
+| Edge and scale | Ingress rate-limit annotations, manifest validation coverage, and operator guidance |
+| Acceptance evidence | `docs/phase6-acceptance.md` |
+
+### Work
+
+#### 1. Automated PolicyReport forwarding
+
+- Turn the existing sanitizer/forwarder into a supported in-cluster entrypoint
+  (in the pinned service image or a dedicated pinned image) that lists
+  PolicyReports through the Kubernetes API and posts normalized batches to the
+  tenant-scoped ingest endpoint.
+- Deploy it as a CronJob in the environment overlays with:
+  - a namespace-scoped ServiceAccount/Role/RoleBinding allowing only
+    `get` and `list` on `wgpolicyk8s.io` PolicyReports in that namespace;
+  - `concurrencyPolicy: Forbid`, bounded backoff, active deadline, and Job
+    history limits;
+  - explicit NetworkPolicy egress for DNS, the Kubernetes API, and the service
+    API only (configure the API server/service CIDR per cluster; do not open
+    broad private ranges);
+  - a tenant-scoped `POLICY_REPORT_WRITE` credential with documented
+    rotation and expiry handling, sourced from External Secrets in production
+    and a bootstrap secret only in development/staging.
+- Fail non-zero on API, authentication, or report-format errors; expose
+  success/failure and last-successful-forward status for alerting; keep reruns
+  idempotent.
+- Remove token values from process listings and logs; never log raw report
+  labels, annotations, or secrets.
+- Keep production sync manual; the production forwarder belongs to
+  `aida-production` once its credential and API endpoint are operator-supplied.
+
+**Acceptance:**
+
+- On disposable `kind`, a scheduled CronJob (not a manual command) forwards a
+  namespace's PolicyReports and the dashboard API reflects the same report and
+  result counts.
+- Re-running the Job reports updates or `unchanged` without duplicate rows; an
+  invalid report, revoked token, or unavailable API causes a failed Job and an
+  alert within the configured window.
+- A policy/RBAC test proves the forwarder ServiceAccount cannot read Secrets or
+  list PolicyReports in another namespace.
+
+#### 2. GitOps promotion, drift, and rollback safety
+
+- Add an automated post-publication workflow that verifies the new signed
+  `main` image (signature, SBOM, provenance, and image security receipt),
+  updates the image digest in all three overlays in one commit, and opens or
+  updates one PR. It must never auto-merge or sync production, and reruns for
+  the same digest must be idempotent.
+- Add a promotion evidence command (for example
+  `scripts/check_policy_reports.py`) that fails closed when expected policies
+  are missing, any report contains `error`, or `fail`/`warn` results are not
+  zero or explicitly accepted with owner, reason, ticket, and expiry. It reads
+  live PolicyReports and prints a machine-readable summary for the promotion
+  record.
+- Add a production preflight check for machine-verifiable prerequisites: no
+  placeholder ingress hosts (`aida.example.com`,
+  `aida-staging.example.com`); no unreplaced broad egress placeholders; a
+  configured TLS secret; `ExternalSecret` and `ClusterSecretStore` references;
+  no in-cluster PostgreSQL or backup resources in production; and narrowed
+  NetworkPolicy bounds. Manual operator approval remains required for RPO/RTO
+  and the restore drill.
+- Document and test rollback by restoring the previous signed image digest via
+  a reviewed overlay change and manual Argo CD sync. State explicitly that
+  schema migrations are forward-only and rollback may require a verified
+  database restore.
+- Add Argo CD status alerts (OutOfSync, sync failed, degraded/unknown health,
+  and production auto-sync unexpectedly enabled) to the alert catalogue in
+  work item 3.
+
+**Acceptance:**
+
+- A simulated image publication creates exactly one digest-bump PR; closing it
+  does not reopen or duplicate the PR until a new digest is published; CI runs
+  the `manifests` gate and the PR is never auto-merged.
+- The promotion gate exits non-zero for missing, erroring, or unaccepted
+  failing reports and zero for clean disposable-cluster reports; it never
+  triggers a production sync.
+- The preflight rejects the repository's placeholder production values and
+  accepts a fully replaced test configuration.
+- A rollback drill on `kind` returns the deployment to the previous signed
+  digest and restores healthy `aida-api` and `aida-worker` pods; evidence is
+  recorded in `docs/phase6-acceptance.md`.
+
+#### 3. Observability, alerting, and runbooks
+
+- Define an operational alert catalogue covering:
+  - API availability, 5xx ratio, and latency; worker availability, queue-depth
+    growth, stale jobs, and repeated scan failures;
+  - evidence-verification failures and artifact digest mismatches;
+  - Kyverno policy `fail` or `error` results for enforced policies and
+    unexpected admission denials;
+  - Argo CD OutOfSync duration, failed syncs, and degraded/unknown health;
+  - PostgreSQL backup Job failure, missing successful backup beyond the
+    retention/grace window, and backup PVC capacity;
+  - PolicyReport forwarder failure or staleness;
+  - TLS certificate expiry where the ingress controller exposes certificate
+    metrics (an operator-provided prerequisite).
+- Ship Prometheus-compatible alert rules as code plus minimal scrape examples
+  for the API `/metrics` endpoint and worker metrics endpoint. Use the
+  existing `SECURITY_SERVICE_METRICS_TOKEN` flow so no secret appears in Git or
+  logs; keep the rules portable across a plain Prometheus or a Prometheus
+  Operator deployment rather than adding a second monitoring stack.
+- Keep worker metrics private through NetworkPolicy; document that the worker
+  metrics endpoint has no built-in authentication or TLS and must not be
+  exposed beyond the monitoring path.
+- Define starting SLIs (availability, error ratio, latency, queue age, backup
+  age, and policy-report failure count) and operator-tunable initial alert
+  thresholds. Document how to tune them from a baseline rather than presenting
+  them as production SLOs.
+- Write a runbook for every alert: symptom, query, likely causes, safe
+  mitigation, rollback/escalation, and recovery verification. Include token
+  rotation, forwarding backlogs, failed backups, and production rollback.
+
+**Acceptance:**
+
+- Rule unit tests prove each alert fires on its synthetic condition and stays
+  quiet on healthy input; CI and `scripts/validate_manifests.py` validate the
+  new manifests and rules.
+- On disposable `kind`, an injected failure (for example stopping the API,
+  failing a backup Job, or breaking the forwarder credential) delivers an alert
+  to a local webhook receiver with the expected runbook reference, and recovery
+  clears it.
+- No alert payload or log contains tokens, secret values, source code, or raw
+  PolicyReport metadata.
+
+#### 4. Backup, offsite copy, restore drills, and retention
+
+- Extend the development/staging backup path with an opt-in offsite copy step:
+  encrypt and upload each verified archive to a separate S3-compatible bucket
+  or prefix with checksum verification, retention/versioning guidance, and
+  failure accounting. Use bucket encryption or client-side encryption from an
+  operator-managed key; never store the key with the archive. In disposable
+  `kind`, a second bucket simulates offsite and must not be described as real
+  disaster recovery. Production continues to rely on provider-managed
+  backups/PITR and must not install the in-cluster backup CronJob or PVC.
+- Add a restore-drill command or Job that restores a selected verified archive
+  into a scratch PostgreSQL instance or database (never the live database by
+  default), verifies the Alembic revision and representative rows (tenant,
+  scan job, findings, evidence), measures restore duration, and exits non-zero
+  on corruption or mismatch. Document RPO/RTO fields for real production
+  operators.
+- Add an opt-in, disabled-by-default artifact-retention Kustomize component
+  that runs `security-admin prune-artifacts` on a schedule with dry-run mode,
+  tenant filter, bounded batch size, run lock, and metrics. It must require a
+  documented precondition that PostgreSQL and artifact storage are backed up
+  before live deletion; dry-run is the default until explicitly enabled.
+- Feed backup, restore, and retention outcomes into the alerts and runbooks
+  from work item 3.
+
+**Acceptance:**
+
+- On disposable `kind`, the backup Job writes a verified archive, the offsite
+  copy matches its SHA-256, and the restore drill recovers the expected Alembic
+  revision and representative application rows into a scratch database.
+- A truncated or corrupted archive or a failed upload makes the backup or drill
+  fail and raises the configured alert; the live database is untouched.
+- Retention dry-run reports candidates without deleting; a controlled prune
+  deletes only expired rows and blobs and leaves unexpired records and audit
+  evidence intact. No retention Job runs by default.
+
+#### 5. Scale limits and edge protection
+
+- Add and validate ingress-level API rate limiting for staging and production
+  using the ingress-nginx rate-limit annotations with conservative,
+  operator-tunable defaults. Document that this complements rather than
+  replaces the per-process API limiter and that multi-replica ingress
+  controllers still require a shared edge limit at the load balancer or
+  provider.
+- Document supported API and worker replica guidance, `/metrics`
+  authentication requirements, and the operator actions required before
+  horizontal scaling. Do not add Redis or another stateful dependency solely
+  for rate limiting in this phase.
+- Add config validation so rate-limit annotations cannot be removed or set
+  to unlimited values silently, and extend the disposable-cluster acceptance
+  checks to cover throttling.
+
+**Acceptance:**
+
+- On disposable `kind` with the ingress controller, a request burst above the
+  configured limit receives throttling responses while normal traffic
+  succeeds, and the limiter behavior is documented without widening API
+  exposure.
+- `scripts/validate_manifests.py` rejects missing or unlimited edge rate-limit
+  annotations in staging and production.
+- The operations runbook accurately describes current rate-limit and replica
+  boundaries without claiming cluster-wide protection from the in-process
+  limiter.
+
+### Out of scope
+
+- Automatic sync or auto-merge for `aida-production` or
+  `aida-policies-enforce`.
+- Real cloud infrastructure provisioning, managed PostgreSQL/S3, DNS/TLS
+  certificate issuance, or executing a restore against production data.
+- New scanners, LLM/model behavior changes, inter-procedural taint-engine
+  work, real-repository detection benchmarking, or OpenSSF Scorecard. Keep
+  those as separate follow-ups rather than mixing them into operations
+  acceptance.
+- Replacing the per-process rate limiter with Redis or a new stateful
+  dependency, or adding a second observability stack.
+- Treating forwarded PolicyReports as the historical system of record or
+  replacing signed receipts.
+
+### Acceptance criteria
+
+Phase 6 is complete only when all of the following are recorded:
+
+1. The five work packages have CI, validator, or policy-test coverage, and the
+   existing `quality`, `service`, `custom-scan`, `supply-chain`, `container`,
+   and `manifests` jobs stay green.
+2. A disposable `kind` run demonstrates scheduled PolicyReport forwarding,
+   alert delivery and recovery for an injected failure, creation of a
+   digest-bump PR, promotion-gate rejection and acceptance, offsite backup copy
+   with a scratch restore, dry-run and controlled retention, rollback, and edge
+   throttling.
+3. Evidence, commands, tool and chart versions, image digests, and limitations
+   are appended to `docs/phase6-acceptance.md` without rewriting historical
+   Phase 5 records. Operational procedures and alert runbooks live in
+   `docs/phase6-operations.md` and are linked from
+   `docs/phase5-kubernetes.md` and `docs/phase4-service.md`.
+4. Production prerequisites remain explicit: real ingress hostnames/TLS,
+   `ClusterSecretStore`, managed PostgreSQL/S3, narrowed egress CIDRs,
+   provider backups/PITR, RPO/RTO, and operator approval. No document claims a
+   live production deployment from disposable-cluster evidence.
+
+### Implementation status
+
+Phase 6 is **planned and awaiting review**. No Phase 6 runtime manifests,
+workflows, scripts, test fixtures, or acceptance records have been implemented
+yet. Start implementation only after this scope and these acceptance criteria
+are reviewed.
+
 ## Suggested Repository Layout
 
 ```text
@@ -427,6 +715,8 @@ tests/
 - Do not let the LLM auto-approve code based on confidence alone.
 - Do not describe a local SQLite hash chain as immutable cryptographic identity.
 - Do not promise zero false negatives; publish measured detection coverage.
+- Do not auto-merge image digest updates, auto-sync production, or treat
+  forwarded PolicyReports as the historical system of record.
 
 ## Recommended Implementation Order
 
@@ -436,6 +726,8 @@ tests/
 4. Phase 3: Trivy, SBOM, signed receipts, and SLSA provenance.
 5. Phase 4: FastAPI, PostgreSQL, workers, dashboard, OpenTelemetry.
 6. Phase 5: Docker Compose, Helm/Argo CD, Kubernetes, Kyverno.
+7. Phase 6: automated PolicyReport forwarding, promotion gates, alerting and
+   runbooks, backup/restore/retention, and edge rate-limit hardening.
 
 ## References
 
