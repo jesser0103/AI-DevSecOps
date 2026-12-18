@@ -462,7 +462,7 @@ The `manifests` job runs on every pull request and on `main`:
 3. `kubeconform -strict` against Kubernetes 1.31 schemas for the workload
    overlays, with the External Secrets CRD schema pinned to a CRDs-catalog
    commit;
-4. `kyverno test deploy/kyverno/tests --require-tests` for the 24 policy
+4. `kyverno test deploy/kyverno/tests --require-tests` for the 28 policy
    expectations.
 
 The `publish-image` job depends on `manifests` in addition to the quality,
