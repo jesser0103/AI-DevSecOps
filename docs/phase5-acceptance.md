@@ -387,3 +387,104 @@ annotations, PolicyReport forwarding, and Argo CD staging sync was completed on
 2026-12-17 and is recorded above. Static rendering, schema validation, policy
 tests, migration/dashboard tests, and forwarder tests continue to cover the
 repository side.
+
+## Dev live acceptance follow-up (2026-12-18)
+
+A second fresh disposable kind cluster (`aida-acceptance`, Kubernetes v1.31.0,
+one control-plane node) ran the follow-up live checks on 2026-12-18 against the
+refreshed signed `main` image
+`ghcr.io/jesser0103/ai-devsecops@sha256:cbc91551b9ebca7e28db48cf4553cc5e9625ecd3f7cef5c9a13a941c6df4d0a3`
+at commit `932a7aaed3b2b0efb7a5fe61930633cbae84ce37`. Only Kyverno and Argo CD
+were installed; External Secrets Operator, ingress-nginx, staging workloads,
+and production rollout were not part of this run.
+
+### Kyverno audit policies and PolicyReports
+
+Kyverno chart `3.10.0` (app `v1.20.0`) ran in `kyverno` with the
+disposable-cluster substitutions used on 2026-12-17: `sourcemation/*:1.20.0`
+mirror images, `ConfigMap/kyverno-node-ca` mounted as
+`/etc/ssl/certs/ca-certificates.crt`, a writable `/tmp` for `SSL_CERT_FILE` and
+`HOME`, and the background/cleanup controllers, webhooks-cleanup, and legacy
+policy-check hooks disabled. The `kyverno-admission-controller` and
+`kyverno-reports-controller` Pods were `Running` and Ready with zero restarts.
+
+Applying `deploy/kyverno/overlays/audit` made all four audit policies
+`Ready=true` (`WebhookConfigured=True`, `RBACPermissionsGranted=True`) with
+`validationActions: [Audit]` and the dev/staging namespace match condition:
+`ValidatingPolicy/aida-image-reference-audit`,
+`ValidatingPolicy/aida-pod-security-audit`,
+`ValidatingPolicy/aida-workload-baseline-audit`, and
+`ImageValidatingPolicy/aida-image-provenance-audit`.
+
+The reports controller produced 17 `PolicyReport` objects in
+`ai-devsecops-dev`, covering 2 Deployments, 2 ReplicaSets, 2 StatefulSets,
+1 CronJob, 3 Jobs, and 7 Pods. Every report had the same summary: `pass: 4`,
+`fail: 0`, `warn: 0`, `error: 0`, and `skip: 0` (68 passing checks total). All
+four audit policies passed on every report, including the batch workloads and
+Job-owned Pods covered by the probe-exemption fix:
+
+- `CronJob/aida-postgres-backup`, `Job/aida-migrate`,
+  `Job/aida-object-store-bucket`, and `Job/aida-postgres-backup-acceptance`
+  each report `aida-workload-baseline-audit: pass`.
+- Job-owned Pods `Pod/aida-migrate-xjcwl`,
+  `Pod/aida-object-store-bucket-v86tf`, and
+  `Pod/aida-postgres-backup-acceptance-t2fkq` each report `pass` for all four
+  policies, including `aida-workload-baseline-audit`.
+
+### Argo CD live sync
+
+Argo CD chart `7.7.0` (app `v2.13.0`) ran in `argocd` with dex and
+notifications disabled, server and applicationSet replicas set to `0`,
+controller and repo-server replicas set to `1`, and the Redis image set to
+`redis:7.2.4-alpine`. The application controller, repo server, and Redis Pods
+were `Running` and Ready with zero restarts, and the
+`argocd-redis-secret-init` Job completed. Applying
+`deploy/argocd/project.yaml`, `deploy/argocd/applications/dev.yaml`, and
+`deploy/argocd/applications/policies-enforce.yaml` created
+`AppProject/ai-devsecops` and the two tested Applications only.
+
+The `ai-devsecops-dev` namespace was created from the dev namespace manifest,
+and `deploy/kubernetes/bootstrap-secrets.sh` with `AIDA_ENVIRONMENT=dev`
+created `aida-object-store-secrets`, `aida-postgres-secrets`, and
+`aida-service-secrets` in that namespace. `Application/aida-dev` completed an
+automated sync from `https://github.com/jesser0103/AI-DevSecOps.git` at
+`targetRevision: main` (path `deploy/kubernetes/overlays/dev`):
+
+- Status `Synced` and `Healthy`; operation phase `Succeeded`, compared
+  revision `932a7aaed3b2b0efb7a5fe61930633cbae84ce37`, started
+  `2026-12-18T16:57:44Z`, finished `2026-12-18T17:06:56Z`, with message
+  `successfully synced (no more tasks)`.
+- The sync result contained 20 Sync resources (Namespace, six NetworkPolicies,
+  ServiceAccount, PVC, Services, StatefulSets, CronJob, migration Job,
+  ConfigMap, and Deployments) plus the PostSync `Job/aida-object-store-bucket`
+  hook. The API, worker, PostgreSQL, and object-store Pods were `Running` and
+  Ready with zero restarts.
+- The `aida-postgres-backups` PVC uses `WaitForFirstConsumer` on the local-path
+  provisioner, so the automated sync initially waited for the PVC to become
+  healthy. A one-off `Job/aida-postgres-backup-acceptance` created from
+  `cronjob/aida-postgres-backup` bound the PVC and completed `1/1` in 9 seconds
+  (`17:05:52Z`–`17:06:01Z`). `Job/aida-migrate` then completed `1/1` in 10
+  seconds (`17:06:23Z`–`17:06:33Z`) and logged `Database schema is ready.`;
+  the PostSync bucket Job completed `1/1` in 10 seconds
+  (`17:06:45Z`–`17:06:55Z`) and logged `created bucket aida-artifacts`.
+- The API, worker, migration Job, and bucket Job ran the app image digest
+  `sha256:cbc91551b9ebca7e28db48cf4553cc5e9625ecd3f7cef5c9a13a941c6df4d0a3`.
+  PostgreSQL and the backup Job used
+  `postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6`,
+  and the object store used
+  `versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158`.
+
+`Application/aida-policies-enforce` was manually triggered at the same
+revision with an `.operation` patch whose `initiatedBy.username` was
+`acceptance-operator`. It reached `Synced` and `Healthy` with operation phase
+`Succeeded` (`startedAt: 2026-12-18T16:57:41Z`,
+`finishedAt: 2026-12-18T16:57:45Z`, message
+`successfully synced (all tasks run)`), creating
+`ImageValidatingPolicy/aida-image-provenance-enforce` and the three
+`ValidatingPolicy` enforce policies. All four enforce policies reported
+`Ready=true` (`WebhookConfigured=True`, `RBACPermissionsGranted=True`) with
+`validationActions: [Deny]`, `failurePolicy: Fail`, and the
+`ai-devsecops-prod` namespace match condition. This validates the manual
+application sync and enforce policy readiness only; it did not deploy
+production workloads or repeat the production ExternalSecret operator
+prerequisites, and `aida-production` remains manual.
