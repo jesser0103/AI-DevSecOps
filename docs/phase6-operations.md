@@ -140,8 +140,10 @@ Prerequisites:
 - the namespace exists and `deployment/aida-api` is rolled out;
 - the target tenant exists (use `AIDA_BOOTSTRAP_TENANT=1
   ./deploy/kubernetes/bootstrap-secrets.sh` once after the API is healthy);
-- the API image includes the `security-admin issue-token` command (the pinned
-  signed service image in this repository does).
+- the API image includes the `security-admin issue-token` command; builds from
+  this change include it, so publish and promote a signed service image before
+  relying on the bootstrap script against a cluster still running an older
+  pinned digest;
 
 Run it after the first sync:
 
@@ -196,8 +198,7 @@ Inspect forwarder status without dumping Secret data:
 
 ```bash
 kubectl get cronjob aida-policy-report-forwarder -n "$AIDA_NAMESPACE"
-kubectl get jobs -n "$AIDA_NAMESPACE" \
-  -l batch.kubernetes.io/cronjob-name=aida-policy-report-forwarder
+kubectl get jobs -n "$AIDA_NAMESPACE"
 kubectl get pods -n "$AIDA_NAMESPACE" \
   -l app.kubernetes.io/name=aida-policy-report-forwarder
 kubectl logs -n "$AIDA_NAMESPACE" job/<job-name>
