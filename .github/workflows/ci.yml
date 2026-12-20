@@ -121,6 +121,8 @@ jobs:
         run: |
           docker run --rm --read-only --tmpfs /tmp aida-service:ci security-admin --help
           docker run --rm --read-only --tmpfs /tmp aida-service:ci security-worker --help
+          docker run --rm --read-only --tmpfs /tmp aida-service:ci \
+            python /app/scripts/forward_policy_reports.py --help
 
       - name: Scan image with Trivy
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0

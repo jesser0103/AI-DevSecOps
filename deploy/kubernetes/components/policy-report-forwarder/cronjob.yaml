@@ -1,0 +1,110 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: aida-policy-report-forwarder
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+  labels:
+    app.kubernetes.io/name: aida-policy-report-forwarder
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/component: policy-report-forwarder
+    app.kubernetes.io/part-of: ai-devsecops
+    app.kubernetes.io/managed-by: kustomize
+    security.aida.io/owner: platform-security
+    security.aida.io/data-classification: restricted
+spec:
+  schedule: "*/5 * * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 300
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: aida-policy-report-forwarder
+            app.kubernetes.io/instance: aida
+            app.kubernetes.io/component: policy-report-forwarder
+            # Keep this distinct from aida-app-egress's part-of selector so the
+            # forwarder is governed only by its narrow egress policy below.
+            app.kubernetes.io/part-of: ai-devsecops-automation
+            app.kubernetes.io/managed-by: kustomize
+            security.aida.io/owner: platform-security
+            security.aida.io/data-classification: restricted
+        spec:
+          serviceAccountName: aida-policy-report-forwarder
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          terminationGracePeriodSeconds: 30
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: forward
+              image: ghcr.io/jesser0103/ai-devsecops:main
+              imagePullPolicy: IfNotPresent
+              command:
+                - /app/.venv/bin/python
+                - /app/scripts/forward_policy_reports.py
+              args:
+                - --from-cluster
+                - --strict
+              envFrom:
+                - secretRef:
+                    name: aida-policy-report-forwarder
+              env:
+                - name: AIDA_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      apiVersion: v1
+                      fieldPath: metadata.namespace
+              volumeMounts:
+                - name: kube-api-access
+                  mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 250m
+                  memory: 128Mi
+          volumes:
+            - name: kube-api-access
+              projected:
+                defaultMode: 420
+                sources:
+                  - serviceAccountToken:
+                      expirationSeconds: 3600
+                      path: token
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items:
+                        - key: ca.crt
+                          path: ca.crt
+                  - downwardAPI:
+                      items:
+                        - fieldRef:
+                            apiVersion: v1
+                            fieldPath: metadata.namespace
+                          path: namespace
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi

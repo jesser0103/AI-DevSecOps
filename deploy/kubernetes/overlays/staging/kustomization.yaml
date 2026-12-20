@@ -11,6 +11,7 @@ resources:
 components:
   - ../../components/postgres
   - ../../components/object-store
+  - ../../components/policy-report-forwarder
 
 images:
   - name: ghcr.io/jesser0103/ai-devsecops

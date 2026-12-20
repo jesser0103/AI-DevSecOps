@@ -1,18 +1,24 @@
 """Forward Kyverno PolicyReports to the tenant-scoped security service API.
 
 The script uses only the Python standard library so it can run from a laptop,
-CI job, or a scheduled task with ``kubectl`` output. It treats report content
-as untrusted admission data: only bounded, control-character-free fields are
+CI job, or a scheduled Kubernetes CronJob. It can read kubectl output from files
+or stdin, or with ``--from-cluster`` list PolicyReports through the Kubernetes
+API using a projected ServiceAccount token. It treats report content as
+untrusted admission data: only bounded, control-character-free fields are
 forwarded, and raw report metadata, labels, and rule properties are dropped
 before the API sees them.
 
-Example:
+Example (manual file input)::
 
     kubectl get policyreport -n ai-devsecops-staging -o json \\
       | python scripts/forward_policy_reports.py \\
           --api-url http://127.0.0.1:8080 \\
           --tenant demo \\
           --token "$AIDA_API_TOKEN"
+
+Example (in-cluster CronJob, strict report-format handling)::
+
+    python /app/scripts/forward_policy_reports.py --from-cluster --strict
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ import argparse
 import json
 import os
 import re
+import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -33,6 +40,10 @@ POLICY_RESULTS = frozenset({"pass", "fail", "warn", "error", "skip"})
 MAX_BATCH_REPORTS = 100
 MAX_RESULTS_PER_REPORT = 500
 MAX_MESSAGE_LENGTH = 2000
+SERVICE_ACCOUNT_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+MAX_KUBERNETES_LIST_PAGES = 20
+MAX_KUBERNETES_LIST_ITEMS = 2000
+MAX_KUBERNETES_LIST_BYTES = 8 * 1024 * 1024
 
 _API_VERSION_RE = re.compile(r"^wgpolicyk8s\.io/[a-z0-9]+$")
 _DNS_SUBDOMAIN_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
@@ -256,6 +267,121 @@ def post_batch(
     return parsed
 
 
+def _kubernetes_api_url() -> str:
+    host = os.environ.get("KUBERNETES_SERVICE_HOST", "").strip()
+    port = (
+        os.environ.get("KUBERNETES_SERVICE_PORT_HTTPS")
+        or os.environ.get("KUBERNETES_SERVICE_PORT")
+        or "443"
+    ).strip()
+    if not host:
+        raise PolicyReportForwardError("KUBERNETES_SERVICE_HOST is not set")
+    if not host.startswith("[") and ":" in host:
+        host = f"[{host}]"
+    if not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise PolicyReportForwardError("KUBERNETES_SERVICE_PORT is invalid")
+    return f"https://{host}:{port}"
+
+
+def _load_service_account_token(token_file: Path) -> str:
+    try:
+        token = token_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        raise PolicyReportForwardError("cannot read Kubernetes service account token") from None
+    if not token or any(character.isspace() for character in token):
+        raise PolicyReportForwardError("Kubernetes service account token is invalid")
+    return token
+
+
+def _load_ssl_context(ca_file: Path) -> ssl.SSLContext:
+    if not ca_file.is_file():
+        raise PolicyReportForwardError("Kubernetes service account CA bundle is missing")
+    try:
+        return ssl.create_default_context(cafile=str(ca_file))
+    except (OSError, ssl.SSLError):
+        raise PolicyReportForwardError("Kubernetes service account CA bundle is invalid") from None
+
+
+def list_cluster_policy_reports(
+    namespace: str,
+    *,
+    api_url: str | None = None,
+    token_file: Path = SERVICE_ACCOUNT_DIR / "token",
+    ca_file: Path = SERVICE_ACCOUNT_DIR / "ca.crt",
+    timeout: float = 30.0,
+    opener: Any = None,
+    ssl_context: ssl.SSLContext | None = None,
+) -> list[Any]:
+    """List namespace PolicyReports through the in-cluster Kubernetes API."""
+    validated_namespace = _required_match(
+        namespace,
+        _DNS_LABEL_RE,
+        field="namespace",
+        limit=63,
+    )
+    base = (api_url if api_url is not None else _kubernetes_api_url()).rstrip("/")
+    if not base.startswith("https://"):
+        raise PolicyReportForwardError("Kubernetes API URL must use https")
+    token = _load_service_account_token(token_file)
+    context = ssl_context if ssl_context is not None else _load_ssl_context(ca_file)
+    url = (
+        f"{base}/apis/wgpolicyk8s.io/v1alpha2/namespaces/"
+        f"{quote(validated_namespace, safe='')}/policyreports"
+    )
+    open_url = urllib.request.urlopen if opener is None else opener
+    items: list[Any] = []
+    continuation: str | None = None
+    total_bytes = 0
+
+    for _ in range(MAX_KUBERNETES_LIST_PAGES):
+        query = "limit=500"
+        if continuation:
+            query += f"&continue={quote(continuation, safe='')}"
+        request = urllib.request.Request(
+            f"{url}?{query}",
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+                "User-Agent": "aida-policy-report-forwarder/1.0",
+            },
+        )
+        remaining = MAX_KUBERNETES_LIST_BYTES - total_bytes
+        try:
+            with open_url(request, timeout=timeout, context=context) as response:
+                raw = response.read(remaining + 1)
+        except urllib.error.HTTPError as exc:
+            raise PolicyReportForwardError(f"Kubernetes API returned HTTP {exc.code}") from None
+        except (urllib.error.URLError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise PolicyReportForwardError(
+                f"cannot reach Kubernetes API: {sanitize_text(str(reason), limit=200)}"
+            ) from None
+        total_bytes += len(raw)
+        if total_bytes > MAX_KUBERNETES_LIST_BYTES:
+            raise PolicyReportForwardError("Kubernetes API response is too large")
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise PolicyReportForwardError("Kubernetes API returned invalid JSON") from None
+        if not isinstance(parsed, Mapping):
+            raise PolicyReportForwardError("Kubernetes API returned an unexpected response")
+        if parsed.get("kind") not in {"PolicyReportList", "List"}:
+            raise PolicyReportForwardError("Kubernetes API returned an unexpected list kind")
+        page_items = parsed.get("items", [])
+        if not isinstance(page_items, list):
+            raise PolicyReportForwardError("Kubernetes API returned an invalid item list")
+        items.extend(page_items)
+        if len(items) > MAX_KUBERNETES_LIST_ITEMS:
+            raise PolicyReportForwardError("Kubernetes API returned too many PolicyReports")
+        metadata = parsed.get("metadata")
+        raw_continue = metadata.get("continue") if isinstance(metadata, Mapping) else None
+        if not isinstance(raw_continue, str) or not raw_continue:
+            return items
+        continuation = raw_continue
+    raise PolicyReportForwardError("Kubernetes API returned too many pages")
+
+
 def _load_input(source: str) -> Any:
     if source == "-":
         return json.load(sys.stdin)
@@ -267,7 +393,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "inputs",
         nargs="*",
-        default=["-"],
+        default=None,
         help="JSON files (PolicyReport, ClusterPolicyReport, or List); default stdin",
     )
     parser.add_argument(
@@ -281,11 +407,37 @@ def _build_parser() -> argparse.ArgumentParser:
         "--namespace",
         action="append",
         default=None,
-        help="limit forwarding to this namespace (may be repeated)",
+        help="limit forwarding to this namespace (may be repeated; one namespace in cluster mode)",
     )
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--from-cluster",
+        action="store_true",
+        help="list PolicyReports through the Kubernetes API using the projected ServiceAccount",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="fail without forwarding when any report is malformed or excluded",
+    )
     return parser
+
+
+def _cluster_namespace(args: argparse.Namespace, parser: argparse.ArgumentParser) -> str:
+    if args.inputs:
+        parser.error("positional inputs cannot be combined with --from-cluster")
+    if args.namespace:
+        if len(args.namespace) != 1:
+            parser.error("--from-cluster accepts exactly one --namespace")
+        return str(args.namespace[0])
+    configured = os.environ.get("AIDA_NAMESPACE", "").strip()
+    if configured:
+        return configured
+    try:
+        return (SERVICE_ACCOUNT_DIR / "namespace").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -296,15 +448,48 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.dry_run and not args.token:
         parser.error("--token or AIDA_API_TOKEN is required unless --dry-run is set")
 
-    namespaces = frozenset(args.namespace) if args.namespace else None
+    cluster_namespace: str | None = None
+    if args.from_cluster:
+        cluster_namespace = _cluster_namespace(args, parser)
+        if not cluster_namespace:
+            print(
+                "Failed to read policy reports: namespace is required "
+                "(--namespace, AIDA_NAMESPACE, or the ServiceAccount namespace file)",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            cluster_namespace = _required_match(
+                cluster_namespace,
+                _DNS_LABEL_RE,
+                field="namespace",
+                limit=63,
+            )
+        except PolicyReportFormatError as exc:
+            print(f"Failed to parse policy reports: {exc}", file=sys.stderr)
+            return 1
+        namespaces = frozenset({cluster_namespace})
+    else:
+        namespaces = frozenset(args.namespace) if args.namespace else None
+
     reports: list[dict[str, Any]] = []
     skipped: list[str] = []
     try:
-        for source in args.inputs:
-            payload = _load_input(source)
-            source_reports, source_skipped = normalize_documents(payload, namespaces=namespaces)
-            reports.extend(source_reports)
-            skipped.extend(source_skipped)
+        if cluster_namespace is not None:
+            cluster_items = list_cluster_policy_reports(cluster_namespace, timeout=args.timeout)
+            reports, skipped = normalize_documents(
+                {"kind": "List", "items": cluster_items},
+                namespaces=namespaces,
+            )
+        else:
+            for source in args.inputs or ["-"]:
+                payload = _load_input(source)
+                source_reports, source_skipped = normalize_documents(payload, namespaces=namespaces)
+                reports.extend(source_reports)
+                skipped.extend(source_skipped)
+    except PolicyReportForwardError as exc:
+        print(f"Failed to read policy reports: {exc}", file=sys.stderr)
+        return 1
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"Failed to read policy reports: {exc}", file=sys.stderr)
         return 1
@@ -321,6 +506,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "unchanged": 0,
         "skipped": len(skipped),
     }
+    if args.strict and skipped:
+        for reason in skipped:
+            print(f"skipped {reason}", file=sys.stderr)
+        summary["failed"] = True
+        print(json.dumps(summary, sort_keys=True))
+        return 1
     if args.dry_run:
         print(json.dumps(summary, sort_keys=True))
         return 0

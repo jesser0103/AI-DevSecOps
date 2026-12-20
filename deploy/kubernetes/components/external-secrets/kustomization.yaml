@@ -8,3 +8,4 @@ kind: Component
 # any restore workflow.
 resources:
   - external-secret.yaml
+  - policy-report-forwarder-external-secret.yaml

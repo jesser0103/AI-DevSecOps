@@ -16,7 +16,8 @@ workspaces
 .ruff_cache
 tests
 docs
-scripts
+scripts/*
+!scripts/forward_policy_reports.py
 docker/fixtures
 docker/observability
 IMPLEMENTATION_ROADMAP.md

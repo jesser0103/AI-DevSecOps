@@ -518,7 +518,9 @@ PolicyReports are ingested by `scripts/forward_policy_reports.py`, which
 sanitizes and batches Kyverno report JSON before POSTing it to the tenant-scoped
 ingest endpoint. See
 [`phase5-kubernetes.md`](phase5-kubernetes.md#policyreport-forwarding-to-the-dashboard)
-for the forwarder workflow.
+for the forwarder workflow. The scheduled in-cluster CronJob, its tenant-scoped
+credential bootstrap/rotation flow, and operational troubleshooting are
+documented in [`phase6-operations.md`](phase6-operations.md).
 
 The JSON equivalent is `GET /api/v1/tenants/{tenant}/dashboard`. Risk reflects
 the latest scan per repository; older scans remain available as history through

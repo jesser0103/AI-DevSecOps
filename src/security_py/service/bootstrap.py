@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
+import jwt
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import select
@@ -13,6 +16,9 @@ from .config import ServiceSettings
 from .db import create_engine, create_session_factory
 from .models import Membership, Tenant
 from .rbac import Role, parse_role
+
+MIN_TOKEN_TTL_SECONDS = 60
+MAX_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
 
 
 class BootstrapError(RuntimeError):
@@ -101,3 +107,63 @@ async def add_member(
             await session.commit()
     finally:
         await engine.dispose()
+
+
+async def issue_token(
+    settings: ServiceSettings,
+    *,
+    tenant_slug: str,
+    subject: str,
+    ttl_seconds: int,
+) -> str:
+    """Issue a bounded HS256 JWT for an existing tenant member."""
+    if settings.jwt_secret is None:
+        raise BootstrapError(
+            "issue-token requires the shared JWT_SECRET (HS256); use an OIDC provider otherwise"
+        )
+    if "HS256" not in settings.algorithms:
+        raise BootstrapError("issue-token requires HS256 to be allowed by JWT_ALGORITHMS")
+    if not MIN_TOKEN_TTL_SECONDS <= ttl_seconds <= MAX_TOKEN_TTL_SECONDS:
+        raise BootstrapError(
+            f"token TTL must be between {MIN_TOKEN_TTL_SECONDS} and {MAX_TOKEN_TTL_SECONDS} seconds"
+        )
+    cleaned_subject = subject.strip()
+    if (
+        not cleaned_subject
+        or len(cleaned_subject) > 200
+        or any(ord(character) < 32 for character in cleaned_subject)
+    ):
+        raise BootstrapError("token subject must be a non-empty printable string up to 200 chars")
+
+    engine = create_engine(settings)
+    try:
+        sessions = create_session_factory(engine)
+        async with sessions() as session:
+            tenant = await session.scalar(select(Tenant).where(Tenant.slug == tenant_slug))
+            if tenant is None:
+                raise BootstrapError(f"Tenant {tenant_slug!r} does not exist")
+            membership = await session.scalar(
+                select(Membership).where(
+                    Membership.tenant_id == tenant.id,
+                    Membership.subject == cleaned_subject,
+                )
+            )
+            if membership is None:
+                raise BootstrapError(
+                    f"Subject {cleaned_subject!r} is not a member of tenant {tenant_slug!r}"
+                )
+            parse_role(membership.role)
+    finally:
+        await engine.dispose()
+
+    now = datetime.now(UTC)
+    claims: dict[str, Any] = {
+        "sub": cleaned_subject,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(seconds=ttl_seconds)).timestamp()),
+    }
+    if settings.jwt_issuer:
+        claims["iss"] = settings.jwt_issuer
+    if settings.jwt_audience:
+        claims["aud"] = settings.jwt_audience
+    return jwt.encode(claims, settings.jwt_secret, algorithm="HS256")

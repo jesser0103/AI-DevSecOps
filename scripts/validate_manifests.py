@@ -30,6 +30,18 @@ PRIVATE_CIDRS = (
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
 )
+FORWARDER_NAME = "aida-policy-report-forwarder"
+FORWARDER_NETWORK_POLICY = "aida-policy-report-forwarder-egress"
+API_INGRESS_NETWORK_POLICY = "aida-api-ingress"
+FORWARDER_SECRET = "aida-policy-report-forwarder"
+FORWARDER_SECRET_KEYS = ("AIDA_API_URL", "AIDA_TENANT", "AIDA_API_TOKEN")
+FORWARDER_SCRIPT = "/app/scripts/forward_policy_reports.py"
+FORWARDER_PYTHON = re.compile(r"^(?:/app/\.venv/bin/)?python(?:3(?:\.[0-9]+)?)?$")
+SERVICE_SECRET_KEYS = (
+    "SECURITY_SERVICE_DATABASE_URL",
+    "SECURITY_SERVICE_JWT_SECRET",
+    "SECURITY_SERVICE_METRICS_TOKEN",
+)
 
 
 class ManifestError(RuntimeError):
@@ -71,6 +83,16 @@ def require(condition: bool, message: str) -> None:
 def metadata(document: Document) -> dict[str, Any]:
     value = document.value.get("metadata")
     return value if isinstance(value, dict) else {}
+
+
+def one_named(documents: Iterable[Document], kind: str, name: str, message: str) -> Document:
+    matches = [
+        document
+        for document in documents
+        if document.value.get("kind") == kind and metadata(document).get("name") == name
+    ]
+    require(len(matches) == 1, message)
+    return matches[0]
 
 
 def annotations(document: Document) -> dict[str, Any]:
@@ -318,6 +340,55 @@ def validate_storage(documents: list[Document], environment: str) -> None:
         )
 
 
+def _mapped_external_secret_keys(document: Document, name: str) -> dict[str, Any]:
+    require(
+        annotations(document).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"production: {name} ExternalSecret must be applied before workloads (wave -2)",
+    )
+    spec = policy_spec(document)
+    require(
+        spec.get("secretStoreRef") == {"kind": "ClusterSecretStore", "name": "aida-secrets"},
+        f"production: {name} ExternalSecret must use the managed ClusterSecretStore aida-secrets",
+    )
+    target = spec.get("target")
+    require(
+        isinstance(target, dict)
+        and target.get("name") == name
+        and target.get("creationPolicy") == "Owner"
+        and target.get("deletionPolicy") == "Retain",
+        f"production: {name} ExternalSecret must own {name} and retain it on deletion",
+    )
+    refresh = spec.get("refreshInterval")
+    require(
+        isinstance(refresh, str) and refresh not in {"", "0s"},
+        f"production: {name} ExternalSecret must refresh credentials from the managed store",
+    )
+    data = spec.get("data")
+    require(
+        isinstance(data, list) and data,
+        f"production: {name} ExternalSecret must map secret keys",
+    )
+    mapped: dict[str, Any] = {}
+    for item in data:
+        require(
+            isinstance(item, dict)
+            and isinstance(item.get("secretKey"), str)
+            and bool(item["secretKey"])
+            and isinstance(item.get("remoteRef"), dict)
+            and isinstance(item["remoteRef"].get("key"), str)
+            and bool(item["remoteRef"]["key"]),
+            f"production: {name} ExternalSecret entries need secretKey and remoteRef.key",
+        )
+        assert isinstance(item, dict)
+        secret_key = item["secretKey"]
+        require(
+            secret_key not in mapped,
+            f"production: {name} ExternalSecret repeats secret key {secret_key}",
+        )
+        mapped[secret_key] = item["remoteRef"]["key"]
+    return mapped
+
+
 def validate_secrets(documents: list[Document], environment: str) -> None:
     plaintext = [d for d in documents if d.value.get("kind") == "Secret"]
     require(
@@ -332,53 +403,42 @@ def validate_secrets(documents: list[Document], environment: str) -> None:
         )
         return
     require(
-        len(external_secrets) == 1,
-        "production: expected one ExternalSecret for aida-service-secrets",
+        len(external_secrets) == 2,
+        "production: expected ExternalSecrets for aida-service-secrets and aida-policy-report-forwarder",
     )
-    document = external_secrets[0]
+    by_name = {metadata(document).get("name"): document for document in external_secrets}
     require(
-        metadata(document).get("name") == "aida-service-secrets",
-        "production: ExternalSecret must be named aida-service-secrets",
+        set(by_name) == {"aida-service-secrets", FORWARDER_SECRET},
+        "production: ExternalSecrets must be named aida-service-secrets and "
+        "aida-policy-report-forwarder",
     )
-    require(
-        annotations(document).get("argocd.argoproj.io/sync-wave") == "-2",
-        "production: ExternalSecret must exist before the migration Job (wave -2)",
-    )
-    spec = policy_spec(document)
-    require(
-        spec.get("secretStoreRef") == {"kind": "ClusterSecretStore", "name": "aida-secrets"},
-        "production: ExternalSecret must use the managed ClusterSecretStore aida-secrets",
-    )
-    target = spec.get("target")
-    require(
-        isinstance(target, dict)
-        and target.get("name") == "aida-service-secrets"
-        and target.get("creationPolicy") == "Owner"
-        and target.get("deletionPolicy") == "Retain",
-        "production: ExternalSecret must own aida-service-secrets and retain it on deletion",
-    )
-    refresh = spec.get("refreshInterval")
-    require(
-        isinstance(refresh, str) and refresh not in {"", "0s"},
-        "production: ExternalSecret must refresh credentials from the managed store",
-    )
-    data = spec.get("data")
-    require(isinstance(data, list) and data, "production: ExternalSecret must map secret keys")
-    mapped = {
-        item.get("secretKey"): item.get("remoteRef", {}).get("key")
-        for item in data
-        if isinstance(item, dict) and isinstance(item.get("remoteRef"), dict)
-    }
-    for key in (
-        "SECURITY_SERVICE_DATABASE_URL",
-        "SECURITY_SERVICE_JWT_SECRET",
-        "SECURITY_SERVICE_METRICS_TOKEN",
-    ):
-        remote_key = mapped.get(key)
+
+    service_secret = by_name["aida-service-secrets"]
+    mapped_service = _mapped_external_secret_keys(service_secret, "aida-service-secrets")
+    for key in SERVICE_SECRET_KEYS:
+        remote_key = mapped_service.get(key)
         require(
             isinstance(remote_key, str) and bool(remote_key),
             f"production: ExternalSecret must map {key} from the managed store",
         )
+
+    forwarder_secret = by_name[FORWARDER_SECRET]
+    mapped_forwarder = _mapped_external_secret_keys(forwarder_secret, FORWARDER_SECRET)
+    require(
+        set(mapped_forwarder) == set(FORWARDER_SECRET_KEYS),
+        "production: forwarder ExternalSecret must map only AIDA_API_URL, "
+        "AIDA_TENANT, and AIDA_API_TOKEN",
+    )
+    for key in FORWARDER_SECRET_KEYS:
+        remote_key = mapped_forwarder.get(key)
+        require(
+            isinstance(remote_key, str) and bool(remote_key),
+            f"production: forwarder ExternalSecret must map {key} from the managed store",
+        )
+    require(
+        len(set(mapped_forwarder.values())) == len(mapped_forwarder),
+        "production: forwarder ExternalSecret must use distinct remote keys",
+    )
 
 
 def validate_backups(documents: list[Document], environment: str) -> None:
@@ -514,6 +574,580 @@ def validate_backups(documents: list[Document], environment: str) -> None:
         and storage[:-2].isdigit()
         and int(storage[:-2]) >= 1,
         f"{environment}: backup PVC must request at least 1Gi",
+    )
+
+
+def _exact_match_labels(selector: Any, expected: dict[str, str]) -> bool:
+    return (
+        isinstance(selector, dict)
+        and selector.get("matchLabels") == expected
+        and "matchExpressions" not in selector
+    )
+
+
+def _selector_selects_labels(selector: Any, labels: dict[str, Any]) -> bool:
+    if not isinstance(selector, dict):
+        return False
+    if selector.get("matchExpressions"):
+        return True
+    match_labels = selector.get("matchLabels", {})
+    if not isinstance(match_labels, dict):
+        return True
+    return all(labels.get(key) == value for key, value in match_labels.items())
+
+
+def _normalized_ports(rule: dict[str, Any], prefix: str) -> set[tuple[str, int]]:
+    ports = rule.get("ports")
+    require(
+        isinstance(ports, list) and bool(ports),
+        f"{prefix}: egress rules must specify explicit ports",
+    )
+    normalized: set[tuple[str, int]] = set()
+    for entry in ports:
+        require(
+            isinstance(entry, dict)
+            and set(entry) == {"protocol", "port"}
+            and entry.get("protocol") in {"TCP", "UDP"}
+            and isinstance(entry.get("port"), int)
+            and not isinstance(entry.get("port"), bool)
+            and 1 <= entry["port"] <= 65535,
+            f"{prefix}: egress rule has an invalid port entry",
+        )
+        normalized.add((entry["protocol"], entry["port"]))
+    return normalized
+
+
+def _forwarder_egress_rule_kind(peers: Any, prefix: str) -> str:
+    require(
+        isinstance(peers, list) and bool(peers),
+        f"{prefix}: egress rules must specify explicit destinations",
+    )
+    if (
+        len(peers) == 1
+        and isinstance(peers[0], dict)
+        and set(peers[0]) == {"namespaceSelector", "podSelector"}
+        and _exact_match_labels(
+            peers[0].get("namespaceSelector"),
+            {"kubernetes.io/metadata.name": "kube-system"},
+        )
+        and _exact_match_labels(peers[0].get("podSelector"), {"k8s-app": "kube-dns"})
+    ):
+        return "DNS"
+    if (
+        len(peers) == 1
+        and isinstance(peers[0], dict)
+        and set(peers[0]) == {"podSelector"}
+        and _exact_match_labels(peers[0].get("podSelector"), {"app.kubernetes.io/name": "aida-api"})
+    ):
+        return "API service"
+    if all(isinstance(peer, dict) and set(peer) == {"ipBlock"} for peer in peers):
+        return "Kubernetes API"
+    raise ManifestError(
+        f"{prefix}: egress rule is not an allowed DNS, API service, or Kubernetes API destination"
+    )
+
+
+def _validate_kube_api_peers(peers: list[Any], prefix: str) -> None:
+    for peer in peers:
+        block = peer.get("ipBlock")
+        require(
+            isinstance(block, dict) and set(block) == {"cidr"},
+            f"{prefix}: Kubernetes API egress must use cidr-only ipBlock peers without exceptions",
+        )
+        cidr = block.get("cidr")
+        require(
+            isinstance(cidr, str) and bool(cidr),
+            f"{prefix}: Kubernetes API egress needs a CIDR",
+        )
+        try:
+            network = ipaddress.ip_network(cidr, strict=True)
+        except ValueError:
+            raise ManifestError(f"{prefix}: invalid Kubernetes API egress CIDR {cidr}") from None
+        require(
+            network.prefixlen == network.max_prefixlen,
+            f"{prefix}: Kubernetes API egress CIDR must be a single host route, not {cidr}",
+        )
+        require(
+            not (network.version == LINK_LOCAL_CIDR.version and network.overlaps(LINK_LOCAL_CIDR)),
+            f"{prefix}: Kubernetes API egress must not allow the metadata address range",
+        )
+        require(
+            any(
+                network.version == private.version and network.subnet_of(private)
+                for private in PRIVATE_CIDRS
+            ),
+            f"{prefix}: Kubernetes API egress CIDR must be a single private host route",
+        )
+
+
+def validate_policy_report_forwarder(documents: list[Document], environment: str) -> None:
+    prefix = f"{environment}: policy report forwarder"
+
+    service_account = one_named(
+        documents,
+        "ServiceAccount",
+        FORWARDER_NAME,
+        f"{prefix}: expected one ServiceAccount {FORWARDER_NAME}",
+    )
+    require(
+        service_account.value.get("automountServiceAccountToken") is False,
+        f"{prefix}: ServiceAccount must disable token automount",
+    )
+    require(
+        annotations(service_account).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: ServiceAccount must be applied before the CronJob (wave -2)",
+    )
+
+    role = one_named(
+        documents,
+        "Role",
+        FORWARDER_NAME,
+        f"{prefix}: expected one Role {FORWARDER_NAME}",
+    )
+    require(
+        annotations(role).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: Role must be applied before the CronJob (wave -2)",
+    )
+    rules = role.value.get("rules")
+    require(
+        isinstance(rules, list) and len(rules) == 1 and isinstance(rules[0], dict),
+        f"{prefix}: Role must declare exactly one rule",
+    )
+    rule = rules[0]
+    require(
+        set(rule) == {"apiGroups", "resources", "verbs"}
+        and rule.get("apiGroups") == ["wgpolicyk8s.io"]
+        and rule.get("resources") == ["policyreports"]
+        and isinstance(rule.get("verbs"), list)
+        and len(rule["verbs"]) == 2
+        and set(rule["verbs"]) == {"get", "list"},
+        f"{prefix}: Role must grant only get/list on wgpolicyk8s.io policyreports",
+    )
+
+    binding = one_named(
+        documents,
+        "RoleBinding",
+        FORWARDER_NAME,
+        f"{prefix}: expected one RoleBinding {FORWARDER_NAME}",
+    )
+    require(
+        annotations(binding).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: RoleBinding must be applied before the CronJob (wave -2)",
+    )
+    require(
+        binding.value.get("roleRef")
+        == {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": FORWARDER_NAME,
+        },
+        f"{prefix}: RoleBinding must reference the namespaced forwarder Role",
+    )
+    subjects = binding.value.get("subjects")
+    require(
+        isinstance(subjects, list) and len(subjects) == 1 and isinstance(subjects[0], dict),
+        f"{prefix}: RoleBinding must bind exactly one ServiceAccount",
+    )
+    subject = subjects[0]
+    require(
+        set(subject) <= {"kind", "name", "namespace"}
+        and subject.get("kind") == "ServiceAccount"
+        and subject.get("name") == FORWARDER_NAME,
+        f"{prefix}: RoleBinding must bind ServiceAccount {FORWARDER_NAME}",
+    )
+    binding_namespace = metadata(binding).get("namespace")
+    if binding_namespace is not None:
+        require(
+            subject.get("namespace") in {None, binding_namespace},
+            f"{prefix}: RoleBinding subject must stay in {binding_namespace}",
+        )
+
+    for document in documents:
+        kind = document.value.get("kind")
+        name = metadata(document).get("name", "<unnamed>")
+        if kind == "ClusterRole":
+            require(name != FORWARDER_NAME, f"{prefix}: ClusterRole is not allowed")
+        if kind in {"ClusterRoleBinding", "RoleBinding"}:
+            subjects_value = document.value.get("subjects")
+            references_forwarder = False
+            if isinstance(subjects_value, list):
+                for candidate in subjects_value:
+                    if (
+                        isinstance(candidate, dict)
+                        and candidate.get("kind") == "ServiceAccount"
+                        and candidate.get("name") == FORWARDER_NAME
+                    ):
+                        references_forwarder = True
+            if kind == "ClusterRoleBinding":
+                require(
+                    not references_forwarder,
+                    f"{prefix}: cluster-scoped RoleBinding for the ServiceAccount is not allowed",
+                )
+            elif name != FORWARDER_NAME:
+                require(
+                    not references_forwarder,
+                    f"{prefix}: only the forwarder RoleBinding may bind the ServiceAccount",
+                )
+
+    cronjob = one_named(
+        documents,
+        "CronJob",
+        FORWARDER_NAME,
+        f"{prefix}: expected one CronJob {FORWARDER_NAME}",
+    )
+    require(
+        annotations(cronjob).get("argocd.argoproj.io/sync-wave") == "0",
+        f"{prefix}: CronJob must be applied in sync wave 0",
+    )
+    spec = policy_spec(cronjob)
+    schedule = spec.get("schedule")
+    require(
+        isinstance(schedule, str) and len(schedule.split()) == 5,
+        f"{prefix}: CronJob schedule must be a five-field cron expression",
+    )
+    require(
+        spec.get("concurrencyPolicy") == "Forbid",
+        f"{prefix}: CronJob must use concurrencyPolicy Forbid",
+    )
+    starting_deadline = spec.get("startingDeadlineSeconds")
+    require(
+        isinstance(starting_deadline, int)
+        and not isinstance(starting_deadline, bool)
+        and 1 <= starting_deadline <= 600,
+        f"{prefix}: CronJob startingDeadlineSeconds must be between 1 and 600",
+    )
+    for field in ("successfulJobsHistoryLimit", "failedJobsHistoryLimit"):
+        history_limit = spec.get(field)
+        require(
+            isinstance(history_limit, int)
+            and not isinstance(history_limit, bool)
+            and 1 <= history_limit <= 5,
+            f"{prefix}: CronJob {field} must be between 1 and 5",
+        )
+
+    job_template = spec.get("jobTemplate")
+    require(isinstance(job_template, dict), f"{prefix}: CronJob needs a jobTemplate")
+    job_spec = job_template.get("spec")
+    require(isinstance(job_spec, dict), f"{prefix}: CronJob needs a Job spec")
+    backoff_limit = job_spec.get("backoffLimit")
+    require(
+        isinstance(backoff_limit, int)
+        and not isinstance(backoff_limit, bool)
+        and 0 <= backoff_limit <= 3,
+        f"{prefix}: CronJob backoffLimit must be bounded to 0-3",
+    )
+    active_deadline = job_spec.get("activeDeadlineSeconds")
+    require(
+        isinstance(active_deadline, int)
+        and not isinstance(active_deadline, bool)
+        and 30 <= active_deadline <= 900,
+        f"{prefix}: CronJob activeDeadlineSeconds must be between 30 and 900",
+    )
+
+    template = job_spec.get("template")
+    require(isinstance(template, dict), f"{prefix}: CronJob template is required")
+    pod_metadata = template.get("metadata")
+    require(isinstance(pod_metadata, dict), f"{prefix}: CronJob pod metadata is required")
+    pod_labels = pod_metadata.get("labels")
+    require(isinstance(pod_labels, dict), f"{prefix}: CronJob pod labels are required")
+    for key in (
+        "app.kubernetes.io/name",
+        "app.kubernetes.io/part-of",
+        "security.aida.io/owner",
+        "security.aida.io/data-classification",
+    ):
+        require(
+            isinstance(pod_labels.get(key), str) and bool(pod_labels[key]),
+            f"{prefix}: pod labels must set {key}",
+        )
+    require(
+        pod_labels.get("app.kubernetes.io/name") == FORWARDER_NAME,
+        f"{prefix}: pod labels must use app.kubernetes.io/name {FORWARDER_NAME}",
+    )
+    require(
+        pod_labels.get("app.kubernetes.io/part-of") != "ai-devsecops",
+        f"{prefix}: pod labels must not be selected by aida-app-egress; "
+        "use a distinct app.kubernetes.io/part-of value",
+    )
+    for policy in documents:
+        if policy.value.get("kind") != "NetworkPolicy":
+            continue
+        policy_name = metadata(policy).get("name", "<unnamed>")
+        if policy_name == FORWARDER_NETWORK_POLICY:
+            continue
+        policy_spec_value = policy_spec(policy)
+        if (
+            policy_spec_value.get("podSelector") == {}
+            and not policy_spec_value.get("ingress")
+            and not policy_spec_value.get("egress")
+        ):
+            continue
+        require(
+            not _selector_selects_labels(policy_spec_value.get("podSelector", {}), pod_labels),
+            f"{prefix}: pod labels must not be selected by another NetworkPolicy ({policy_name})",
+        )
+
+    pod_spec = template.get("spec")
+    require(isinstance(pod_spec, dict), f"{prefix}: CronJob pod spec is required")
+    require(
+        pod_spec.get("serviceAccountName") == FORWARDER_NAME,
+        f"{prefix}: CronJob must use ServiceAccount {FORWARDER_NAME}",
+    )
+    require(
+        pod_spec.get("automountServiceAccountToken") is False,
+        f"{prefix}: CronJob pod must disable token automount",
+    )
+    require(
+        pod_spec.get("restartPolicy") == "Never",
+        f"{prefix}: CronJob pods must use restartPolicy Never",
+    )
+    require(not pod_spec.get("initContainers"), f"{prefix}: init containers are not allowed")
+    pod_containers = pod_spec.get("containers")
+    require(
+        isinstance(pod_containers, list)
+        and len(pod_containers) == 1
+        and isinstance(pod_containers[0], dict),
+        f"{prefix}: CronJob must run exactly one forwarder container",
+    )
+    container = pod_containers[0]
+    image = container.get("image")
+    require(
+        isinstance(image, str)
+        and bool(DIGEST_IMAGE.match(image))
+        and image.startswith(f"{APP_IMAGE}@sha256:"),
+        f"{prefix}: forwarder image must be the digest-pinned service image",
+    )
+    command = container.get("command")
+    require(
+        isinstance(command, list)
+        and len(command) == 2
+        and isinstance(command[0], str)
+        and bool(FORWARDER_PYTHON.match(command[0]))
+        and command[1] == FORWARDER_SCRIPT,
+        f"{prefix}: container must invoke {FORWARDER_SCRIPT} directly with Python (no shell)",
+    )
+    args = container.get("args")
+    require(
+        isinstance(args, list)
+        and len(args) == 2
+        and all(isinstance(arg, str) for arg in args)
+        and set(args) == {"--from-cluster", "--strict"},
+        f"{prefix}: container must only receive --from-cluster and --strict",
+    )
+    require(
+        container.get("envFrom") == [{"secretRef": {"name": FORWARDER_SECRET}}],
+        f"{prefix}: envFrom must reference only Secret {FORWARDER_SECRET}",
+    )
+    env = container.get("env")
+    require(
+        isinstance(env, list)
+        and len(env) == 1
+        and isinstance(env[0], dict)
+        and set(env[0]) == {"name", "valueFrom"}
+        and env[0].get("name") == "AIDA_NAMESPACE"
+        and env[0].get("valueFrom")
+        == {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.namespace"}},
+        f"{prefix}: env must define only AIDA_NAMESPACE from metadata.namespace; "
+        "credentials must come from the Secret",
+    )
+
+    volume_mounts = container.get("volumeMounts")
+    require(isinstance(volume_mounts, list), f"{prefix}: container volumeMounts are required")
+    sa_mounts = [
+        mount
+        for mount in volume_mounts
+        if isinstance(mount, dict)
+        and mount.get("mountPath") == "/var/run/secrets/kubernetes.io/serviceaccount"
+    ]
+    require(
+        len(sa_mounts) == 1
+        and sa_mounts[0].get("readOnly") is True
+        and isinstance(sa_mounts[0].get("name"), str)
+        and bool(sa_mounts[0]["name"]),
+        f"{prefix}: ServiceAccount token volume must be mounted read-only",
+    )
+    sa_volume_name = sa_mounts[0]["name"]
+    volumes = pod_spec.get("volumes")
+    require(isinstance(volumes, list), f"{prefix}: pod volumes are required")
+    volume_by_name: dict[str, dict[str, Any]] = {}
+    for volume in volumes:
+        require(isinstance(volume, dict), f"{prefix}: pod volumes must be objects")
+        require(
+            set(volume) <= {"name", "projected", "emptyDir"},
+            f"{prefix}: pod volumes must be projected ServiceAccount data or bounded emptyDir",
+        )
+        volume_name = volume.get("name")
+        require(
+            isinstance(volume_name, str) and bool(volume_name),
+            f"{prefix}: pod volumes need a name",
+        )
+        require(
+            volume_name not in volume_by_name,
+            f"{prefix}: pod volume names must be unique",
+        )
+        if "emptyDir" in volume:
+            empty_dir = volume["emptyDir"]
+            require(
+                isinstance(empty_dir, dict) and bool(empty_dir.get("sizeLimit")),
+                f"{prefix}: emptyDir volumes must set sizeLimit",
+            )
+        volume_by_name[volume_name] = volume
+    require(
+        sa_volume_name in volume_by_name,
+        f"{prefix}: mounted ServiceAccount volume {sa_volume_name} was not found",
+    )
+    projected = volume_by_name[sa_volume_name].get("projected")
+    require(isinstance(projected, dict), f"{prefix}: ServiceAccount volume must be projected")
+    sources = projected.get("sources")
+    require(
+        isinstance(sources, list) and len(sources) == 3,
+        f"{prefix}: ServiceAccount volume must contain only token, CA, and namespace sources",
+    )
+    for source in sources:
+        require(
+            isinstance(source, dict)
+            and len(source) == 1
+            and next(iter(source)) in {"serviceAccountToken", "configMap", "downwardAPI"},
+            f"{prefix}: ServiceAccount volume must contain only token, CA, and namespace sources",
+        )
+    token_sources = [
+        source["serviceAccountToken"]
+        for source in sources
+        if isinstance(source, dict) and "serviceAccountToken" in source
+    ]
+    ca_sources = [
+        source["configMap"]
+        for source in sources
+        if isinstance(source, dict) and "configMap" in source
+    ]
+    namespace_sources = [
+        source["downwardAPI"]
+        for source in sources
+        if isinstance(source, dict) and "downwardAPI" in source
+    ]
+    require(
+        len(token_sources) == 1
+        and isinstance(token_sources[0], dict)
+        and token_sources[0].get("path") == "token"
+        and isinstance(token_sources[0].get("expirationSeconds"), int)
+        and not isinstance(token_sources[0].get("expirationSeconds"), bool)
+        and 60 <= token_sources[0]["expirationSeconds"] <= 86400,
+        f"{prefix}: ServiceAccount token projection must be bounded",
+    )
+    require(
+        len(ca_sources) == 1
+        and isinstance(ca_sources[0], dict)
+        and ca_sources[0].get("name") == "kube-root-ca.crt"
+        and ca_sources[0].get("items") == [{"key": "ca.crt", "path": "ca.crt"}],
+        f"{prefix}: ServiceAccount volume must project the cluster CA bundle",
+    )
+    require(
+        len(namespace_sources) == 1
+        and isinstance(namespace_sources[0], dict)
+        and namespace_sources[0].get("items")
+        == [
+            {
+                "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.namespace"},
+                "path": "namespace",
+            }
+        ],
+        f"{prefix}: ServiceAccount volume must project the pod namespace",
+    )
+
+    network_policy = one_named(
+        documents,
+        "NetworkPolicy",
+        FORWARDER_NETWORK_POLICY,
+        f"{prefix}: expected one NetworkPolicy {FORWARDER_NETWORK_POLICY}",
+    )
+    require(
+        annotations(network_policy).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: NetworkPolicy must be applied before the CronJob (wave -2)",
+    )
+    policy = policy_spec(network_policy)
+    require(
+        policy.get("podSelector") == {"matchLabels": {"app.kubernetes.io/name": FORWARDER_NAME}},
+        f"{prefix}: NetworkPolicy must select only the forwarder pods",
+    )
+    require(
+        policy.get("policyTypes") == ["Egress"] and not policy.get("ingress"),
+        f"{prefix}: NetworkPolicy must be egress-only",
+    )
+    egress = policy.get("egress")
+    require(
+        isinstance(egress, list) and len(egress) == 3,
+        f"{prefix}: NetworkPolicy must declare exactly DNS, API service, and Kubernetes API egress",
+    )
+    counts = {"DNS": 0, "API service": 0, "Kubernetes API": 0}
+    for rule_entry in egress:
+        require(isinstance(rule_entry, dict), f"{prefix}: egress rules must be objects")
+        peers = rule_entry.get("to")
+        rule_kind = _forwarder_egress_rule_kind(peers, prefix)
+        ports = _normalized_ports(rule_entry, f"{prefix} {rule_kind} egress")
+        if rule_kind == "DNS":
+            require(
+                ports == {("UDP", 53), ("TCP", 53)},
+                f"{prefix}: DNS egress must allow only UDP/TCP 53",
+            )
+        elif rule_kind == "API service":
+            require(
+                ports == {("TCP", 8080)},
+                f"{prefix}: API service egress must allow only TCP 8080",
+            )
+        else:
+            assert isinstance(peers, list)
+            _validate_kube_api_peers(peers, prefix)
+            require(
+                ports == {("TCP", 443)},
+                f"{prefix}: Kubernetes API egress must allow only TCP 443",
+            )
+        counts[rule_kind] += 1
+    for rule_kind, count in counts.items():
+        require(
+            count == 1,
+            f"{prefix}: NetworkPolicy needs exactly one {rule_kind} egress rule",
+        )
+
+    _validate_api_ingress_allows_forwarder(documents, prefix)
+
+
+def _validate_api_ingress_allows_forwarder(documents: list[Document], prefix: str) -> None:
+    policy = one_named(
+        documents,
+        "NetworkPolicy",
+        API_INGRESS_NETWORK_POLICY,
+        f"{prefix}: expected one NetworkPolicy {API_INGRESS_NETWORK_POLICY}",
+    )
+    spec = policy_spec(policy)
+    require(
+        _exact_match_labels(spec.get("podSelector"), {"app.kubernetes.io/name": "aida-api"}),
+        f"{prefix}: {API_INGRESS_NETWORK_POLICY} must select aida-api pods",
+    )
+    require(
+        "Ingress" in spec.get("policyTypes", []),
+        f"{prefix}: {API_INGRESS_NETWORK_POLICY} must enforce ingress",
+    )
+    ingress = spec.get("ingress")
+    require(
+        isinstance(ingress, list) and bool(ingress),
+        f"{prefix}: {API_INGRESS_NETWORK_POLICY} must declare ingress rules",
+    )
+    expected_peer = {"podSelector": {"matchLabels": {"app.kubernetes.io/name": FORWARDER_NAME}}}
+    expected_ports = {"protocol": "TCP", "port": 8080}
+    matches = 0
+    for rule in ingress:
+        if not isinstance(rule, dict) or rule.get("from") != [expected_peer]:
+            continue
+        require(
+            set(rule) == {"from", "ports"} and rule.get("ports") == [expected_ports],
+            f"{prefix}: {API_INGRESS_NETWORK_POLICY} must allow only TCP 8080 "
+            "from forwarder pods in the same namespace",
+        )
+        matches += 1
+    require(
+        matches == 1,
+        f"{prefix}: {API_INGRESS_NETWORK_POLICY} must allow exactly one ingress rule "
+        "from forwarder pods in the same namespace on TCP 8080",
     )
 
 
@@ -908,6 +1542,7 @@ def main() -> int:
             documents = load_documents(run_kustomize(args.kustomize, overlay), str(overlay))
             validate_kubernetes(documents, environment)
             validate_app_image(documents, environment)
+            validate_policy_report_forwarder(documents, environment)
             validate_storage(documents, environment)
             validate_secrets(documents, environment)
             validate_backups(documents, environment)
