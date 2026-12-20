@@ -459,6 +459,10 @@ ones that require a production operator explicit.
 
 #### 1. Automated PolicyReport forwarding
 
+**Status (2026-12-20):** Implemented. Disposable-kind acceptance evidence is
+recorded in [`docs/phase6-acceptance.md`](docs/phase6-acceptance.md); alert
+rules and delivery remain in work item 3.
+
 - Turn the existing sanitizer/forwarder into a supported in-cluster entrypoint
   (in the pinned service image or a dedicated pinned image) that lists
   PolicyReports through the Kubernetes API and posts normalized batches to the
@@ -679,10 +683,17 @@ Phase 6 is complete only when all of the following are recorded:
 
 ### Implementation status
 
-Phase 6 is **planned and awaiting review**. No Phase 6 runtime manifests,
-workflows, scripts, test fixtures, or acceptance records have been implemented
-yet. Start implementation only after this scope and these acceptance criteria
-are reviewed.
+Phase 6 is **in progress**. Work item 1 (automated in-cluster PolicyReport
+forwarding) is implemented: the pinned service image carries the cluster-mode
+forwarder, the overlays deploy the bounded CronJob, least-privilege RBAC,
+narrow NetworkPolicy, and tenant-scoped credential flow, and disposable-kind
+acceptance evidence is recorded in
+[`docs/phase6-acceptance.md`](docs/phase6-acceptance.md) with operating
+procedures in [`docs/phase6-operations.md`](docs/phase6-operations.md). Alert
+rules and delivery remain in work item 3, and production sync remains manual.
+Work items 2-5 (promotion/drift/rollback, observability/alert delivery,
+backup/DR/retention, and edge/scale) are still planned and have not been
+implemented or accepted.
 
 ## Suggested Repository Layout
 

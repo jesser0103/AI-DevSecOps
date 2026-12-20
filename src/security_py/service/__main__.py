@@ -6,6 +6,7 @@ Examples::
     python -m security_py.service migrate
     python -m security_py.service create-tenant --slug acme --name Acme --admin-subject alice
     python -m security_py.service add-member --tenant acme --subject bob --role reviewer
+    python -m security_py.service issue-token --tenant acme --subject bob --ttl-seconds 3600
 
 The installed ``security-admin`` command is equivalent.
 """
@@ -16,7 +17,7 @@ import argparse
 import asyncio
 import sys
 
-from .bootstrap import BootstrapError, add_member, create_tenant, init_db
+from .bootstrap import BootstrapError, add_member, create_tenant, init_db, issue_token
 from .config import ServiceSettings
 from .rbac import Role
 from .retention import RetentionError, prune_artifacts
@@ -43,6 +44,14 @@ async def _dispatch(args: argparse.Namespace) -> None:
             role_value=args.role,
         )
         print(f"Added {args.subject!r} to {args.tenant!r} as {args.role!r}.")
+    elif args.command == "issue-token":
+        token = await issue_token(
+            settings,
+            tenant_slug=args.tenant,
+            subject=args.subject,
+            ttl_seconds=args.ttl_seconds,
+        )
+        print(token)
     elif args.command == "prune-artifacts":
         report = await prune_artifacts(
             settings,
@@ -79,6 +88,14 @@ def main() -> None:
     member_parser.add_argument("--tenant", required=True)
     member_parser.add_argument("--subject", required=True)
     member_parser.add_argument("--role", required=True, choices=[role.value for role in Role])
+
+    token_parser = subparsers.add_parser(
+        "issue-token",
+        help="Issue a tenant-scoped automation JWT (requires shared HS256 JWT_SECRET)",
+    )
+    token_parser.add_argument("--tenant", required=True)
+    token_parser.add_argument("--subject", required=True)
+    token_parser.add_argument("--ttl-seconds", type=int, default=3600)
 
     prune_parser = subparsers.add_parser(
         "prune-artifacts",

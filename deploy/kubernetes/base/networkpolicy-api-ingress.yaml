@@ -16,6 +16,15 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    # The in-cluster PolicyReport forwarder runs in the same namespace and
+    # must be able to reach the API pods through the aida-api Service.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aida-policy-report-forwarder
+      ports:
+        - protocol: TCP
+          port: 8080
     - from:
         - namespaceSelector:
             matchLabels:

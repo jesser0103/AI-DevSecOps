@@ -108,7 +108,8 @@ The ingress hosts are placeholders:
 
 Replace the placeholder hosts with the real DNS names and provision the TLS
 secrets before deploying to a real cluster. The API NetworkPolicy only admits
-ingress from the `ingress-nginx` and `monitoring` namespaces; patch the
+ingress from the `ingress-nginx` and `monitoring` namespaces and from
+same-namespace `aida-policy-report-forwarder` pods on port 8080; patch the
 namespace labels if your controller or scraper uses different names.
 
 ## Secrets
@@ -119,9 +120,10 @@ objects; `scripts/validate_manifests.py` fails if one is added.
 ### Production: managed secret store
 
 The production overlay includes `deploy/kubernetes/components/external-secrets`.
-It declares one `ExternalSecret` named `aida-service-secrets` in
-`ai-devsecops-prod` that syncs every hour from the cluster-scoped
-`ClusterSecretStore` `aida-secrets`:
+It declares two `ExternalSecret` resources in `ai-devsecops-prod` that sync
+every hour from the cluster-scoped `ClusterSecretStore` `aida-secrets`:
+
+`aida-service-secrets` maps the service credentials:
 
 | Kubernetes Secret key | Remote key in the managed store |
 |---|---|
@@ -129,13 +131,25 @@ It declares one `ExternalSecret` named `aida-service-secrets` in
 | `SECURITY_SERVICE_JWT_SECRET` | `ai-devsecops/production/jwt-secret` |
 | `SECURITY_SERVICE_METRICS_TOKEN` | `ai-devsecops/production/metrics-token` |
 
+`aida-policy-report-forwarder` maps the scheduled forwarder's tenant-scoped
+credential and endpoint:
+
+| Kubernetes Secret key | Remote key in the managed store |
+|---|---|
+| `AIDA_API_URL` | `ai-devsecops/production/policy-report-forwarder-api-url` |
+| `AIDA_TENANT` | `ai-devsecops/production/policy-report-forwarder-tenant` |
+| `AIDA_API_TOKEN` | `ai-devsecops/production/policy-report-forwarder-token` |
+
 Create the managed secret values and the `ClusterSecretStore` before syncing
-`aida-production`; External Secrets Operator owns the resulting Secret and
-refreshes it when the managed values rotate. Restart the Deployments after a
-rotation if the process reads environment variables only at startup. If
-production uses static S3 credentials, add `AWS_ACCESS_KEY_ID` and
-`AWS_SECRET_ACCESS_KEY` mappings to the `ExternalSecret`; prefer IRSA or
-workload identity where the cluster supports it.
+`aida-production`; External Secrets Operator owns the resulting Secrets and
+refreshes them when the managed values rotate. Restart the Deployments after a
+service credential rotation if the process reads environment variables only at
+startup; the forwarder CronJob picks up its rotated Secret on the next run. See
+[`phase6-operations.md`](phase6-operations.md) for the forwarder credential
+TTL, rotation, and troubleshooting procedure. If production uses static S3
+credentials, add `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` mappings to
+`aida-service-secrets`; prefer IRSA or workload identity where the cluster
+supports it.
 
 ### Development, staging, and fallback bootstrap
 
@@ -445,6 +459,12 @@ report counts, namespaces, and up to 20 open violations to the dashboard
 response/template. Keep the raw PolicyReports and your signed receipts as the
 historical system of record; forwarding is a dashboard convenience and preserves
 the audit trail.
+
+Development, staging, and production overlays also deploy the scheduled
+in-cluster forwarder (`aida-policy-report-forwarder`). Its credential
+bootstrap/rotation flow, TTL handling, NetworkPolicy prerequisites, failure
+triage, and log-safety rules are documented in
+[`phase6-operations.md`](phase6-operations.md).
 
 ## CI validation
 

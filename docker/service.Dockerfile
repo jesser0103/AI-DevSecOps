@@ -53,6 +53,7 @@ WORKDIR /app
 
 COPY --from=builder --chown=${UID}:${GID} /app/.venv /app/.venv
 COPY --chown=${UID}:${GID} pyproject.toml uv.lock /app/
+COPY --chown=${UID}:${GID} scripts/forward_policy_reports.py /app/scripts/forward_policy_reports.py
 
 USER ${UID}:${GID}
 
