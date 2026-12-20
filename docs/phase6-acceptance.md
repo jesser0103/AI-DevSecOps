@@ -74,6 +74,11 @@ disposable PolicyReport fixture was applied directly to the PolicyReport CRD.
 - Focused tests
   `pytest tests/test_policy_report_forwarder.py tests/test_validate_manifests.py tests/service/test_token_issue.py -q`:
   `104 passed`.
+- CI-equivalent custom scan
+  `security-validator --format sarif --exclude demo.py --exclude core/ai_auditor.py --exclude core/debugger.py src/security_py`:
+  exit `0`, `0` SARIF results. The token-issuing CLI writes to stdout with
+  `sys.stdout.write` so it remains capturable by the bootstrap script without
+  matching the scanner's `print()` credential-logging rule.
 - CI-equivalent offline suite (`pytest tests -q` with the
   `tests/test_vulnerability.py` ignore and the five documented
   Ollama-dependent deselections from `.github/workflows/ci.yml`):

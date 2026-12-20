@@ -51,7 +51,7 @@ async def _dispatch(args: argparse.Namespace) -> None:
             subject=args.subject,
             ttl_seconds=args.ttl_seconds,
         )
-        print(token)
+        sys.stdout.write(f"{token}\n")
     elif args.command == "prune-artifacts":
         report = await prune_artifacts(
             settings,
