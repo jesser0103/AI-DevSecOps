@@ -299,3 +299,39 @@ manual. Before an operator syncs it:
    configured interval and the next CronJob run uses it. Removing the subject's
    tenant membership or changing the signing configuration revokes access
    immediately.
+
+## Work item 2: GitOps promotion, drift, and rollback safety
+
+### Production readiness preflight (2026-12-20)
+
+`scripts/check_production_readiness.py` was implemented and verified against
+the rendered production overlay and its unit-test fixtures:
+
+- `kubectl kustomize deploy/kubernetes/overlays/production` rendered 22
+  documents. Running `python scripts/check_production_readiness.py <rendered>`
+  exited `1` with `ok: false` and `failure_count: 6`: two `ingress` failures
+  for `aida.example.com` in the TLS block and rule, and four `network_egress`
+  failures for the two `10.0.0.0/8` private egress placeholders (two rejected
+  as broader than the narrowed `/24` bound and two missing narrowed endpoint
+  rules). `external_secrets` and `in_cluster_data` passed for the current
+  ExternalSecret wiring and absence of in-cluster data components in the
+  production overlay.
+- A disposable rendered copy with the ingress host replaced by
+  `aida.prod.acme-corp.net` and the private egress CIDRs replaced by
+  `10.42.10.0/24` (TCP 5432) and `10.42.20.0/24` (TCP 443) exited `0` with
+  `ok: true`, `decision: "pass"`, `documents: 22`, and `failure_count: 0`.
+- `python -m pytest tests/test_check_production_readiness.py -q` passed 56
+  tests covering placeholder hosts and TLS configuration, ExternalSecret and
+  ClusterSecretStore references, key mappings and `dataFrom`, plaintext Secret
+  rejection, in-cluster PostgreSQL/object-store/backup rejection, broad or
+  invalid CIDRs, port and selector bounds, bounded failure output, and CLI
+  error handling that does not echo malformed manifest content.
+- `scripts/validate_manifests.py` continued to pass dev, staging, production,
+  Kyverno audit/enforce, and Argo CD validation, so the stricter preflight did
+  not break the existing placeholder production overlay CI gate.
+
+This is static manifest and fixture evidence only. It does not provision or
+prove a real production cluster, TLS Secret, `ClusterSecretStore`, managed
+PostgreSQL/S3, provider backups/PITR, or a restore drill. RPO/RTO and
+restore-drill approval remain operator-owned, and `aida-production` remains
+manual.

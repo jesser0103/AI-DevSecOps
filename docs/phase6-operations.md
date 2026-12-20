@@ -1,7 +1,8 @@
 # Phase 6: Day-2 operations
 
-This guide covers the operational paths added in Phase 6, starting with the
-automated in-cluster PolicyReport forwarder. Kyverno PolicyReports and signed
+This guide covers the operational paths added in Phase 6: the automated
+in-cluster PolicyReport forwarder and the production promotion preflight.
+Kyverno PolicyReports and signed
 receipts remain the system of record; rows forwarded into the security service
 are an operational index for the tenant dashboard, not portable proof.
 
@@ -191,6 +192,44 @@ script arguments or logs. Override defaults with `AIDA_FORWARDER_SUBJECT`,
   `SECURITY_SERVICE_JWT_SECRET` (rotating a shared HS256 secret invalidates all
   HS256 tokens and requires restarting the API/worker after updating the
   Secret).
+
+## Production promotion preflight
+
+Before syncing `aida-production`, run the read-only readiness preflight against
+the rendered production overlay:
+
+```bash
+python scripts/check_production_readiness.py
+# Or render explicitly (kustomize must be on PATH):
+kustomize build deploy/kubernetes/overlays/production \
+  | python scripts/check_production_readiness.py -
+```
+
+The command never contacts a cluster or triggers Argo CD. It writes one JSON
+summary to stdout, bounded failure lines to stderr, and exits `0` only when
+every check passes. Unreadable or invalid input fails closed with
+`check: "input"` and exit `1`.
+
+| Check | Requirement |
+|---|---|
+| `ingress` | Exactly one Ingress. Every rule host is a concrete lowercase DNS name covered by a TLS block, and each TLS block has a valid non-placeholder `secretName`. Placeholder or reserved names such as `aida.example.com`, `aida-staging.example.com`, `example.net`, `*.test`, `*.invalid`, `placeholder`, `todo`, and template markers are rejected. |
+| `external_secrets` | No plaintext `Secret` resources. Exactly `ExternalSecret/aida-service-secrets` and `ExternalSecret/aida-policy-report-forwarder`; both reference `ClusterSecretStore/aida-secrets`, target a Secret of the same name, and map explicit, distinct, non-placeholder remote keys through `spec.data` (no `dataFrom`). The service ExternalSecret must map all three service keys; the forwarder must map exactly `AIDA_API_URL`, `AIDA_TENANT`, and `AIDA_API_TOKEN`. |
+| `in_cluster_data` | No resource named for or labeled as an in-cluster PostgreSQL, object-store, or backup component, and no workload container using an in-cluster data/backup image marker (`postgres`, `versitygw`, `minio`). |
+| `network_egress` | Required policies `aida-default-deny`, `aida-app-egress`, and `aida-policy-report-forwarder-egress` remain present. Every egress rule declares explicit ports (no `endPort` ranges) and destinations, and peer selectors cannot be empty or broad. `aida-app-egress` must include narrowed private endpoint rules for TCP `5432` and `443` with CIDRs `/24` or narrower; public rules allow only TCP `22`/`443`, and `0.0.0.0/0` must exclude `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and `169.254.0.0/16`. Private CIDRs must fit one private range without recreating it, may allow only TCP `5432`/`443`, and must not overlap link-local/metadata addresses. The forwarder Kubernetes API route must remain a private single-host `/32` on TCP `443`. |
+
+The checked-in production overlay intentionally fails this preflight: it still
+contains the `aida.example.com` ingress placeholder and the two broad
+`10.0.0.0/8` egress placeholders. Replace the host and both endpoint CIDRs with
+reviewed production values, provision the TLS Secret and
+`ClusterSecretStore`, and confirm the updated overlay exits `0`. Unit tests
+cover both sides: the repository placeholder values are rejected and a fully
+replaced test configuration is accepted.
+
+The preflight verifies manifests only. It cannot prove that the TLS Secret,
+`ClusterSecretStore`, managed PostgreSQL/S3, or provider backups/PITR exist,
+nor that a restore drill succeeded. Manual operator approval for RPO/RTO and
+the restore drill is still required before any manual sync of
+`aida-production`; never auto-sync or auto-merge production changes.
 
 ## Operating and troubleshooting
 
