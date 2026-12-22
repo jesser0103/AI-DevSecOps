@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    # Overlay-only promotion merges must not republish the service image and
+    # create an endless digest-bump PR loop. Pull requests still run all gates.
+    paths-ignore:
+      - deploy/kubernetes/overlays/dev/kustomization.yaml
+      - deploy/kubernetes/overlays/staging/kustomization.yaml
+      - deploy/kubernetes/overlays/production/kustomization.yaml
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
@@ -306,6 +312,9 @@ jobs:
       (github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    outputs:
+      image_ref: ${{ steps.record.outputs.image_ref }}
+      image_digest: ${{ steps.record.outputs.image_digest }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -366,6 +375,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Record digest and extract provenance
+        id: record
         env:
           BUILD_METADATA: ${{ steps.build.outputs.metadata }}
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -377,6 +387,8 @@ jobs:
           test "$metadata_digest" = "$DIGEST"
           IMAGE_REF="${IMAGE_NAME}@${DIGEST}"
           echo "IMAGE_REF=$IMAGE_REF" >> "$GITHUB_ENV"
+          echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
+          echo "image_digest=$DIGEST" >> "$GITHUB_OUTPUT"
           echo "$IMAGE_REF" > service-image-reference.txt
           printf '%s' "$BUILD_METADATA" > service-image-build-metadata.json
           printf '%s' "$BUILD_METADATA" \
@@ -481,6 +493,80 @@ jobs:
             service-image-receipt.json
           if-no-files-found: error
           retention-days: 30
+
+  promote-digest:
+    needs: [publish-image]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          token: ${{ secrets.DIGEST_PROMOTION_TOKEN || github.token }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv and locked dependencies
+        run: |
+          python -m pip install uv==0.9.29
+          uv sync --extra dev --locked
+
+      - name: Install pinned Kustomize for overlay validation
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl --fail --silent --show-error --location \
+            --output /tmp/kustomize.tar.gz \
+            "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.8.3/kustomize_v5.8.3_linux_amd64.tar.gz"
+          tar --extract --gzip --file /tmp/kustomize.tar.gz --directory "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/kustomize" version
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Download signed image evidence
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: service-image-evidence-${{ github.sha }}
+          path: evidence
+
+      - name: Verify signed main image and open or update digest-bump PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.DIGEST_PROMOTION_TOKEN || github.token }}
+          # The built-in token cannot trigger pull_request workflows. Dispatch
+          # CI explicitly on the promotion branch so the manifests gate runs.
+          # A configured PAT triggers pull_request workflows on its own.
+          DISPATCH_CI_WORKFLOW: ${{ secrets.DIGEST_PROMOTION_TOKEN == '' && 'ci.yml' || '' }}
+          IMAGE_REF: ${{ needs.publish-image.outputs.image_ref }}
+          IMAGE_DIGEST: ${{ needs.publish-image.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          uv run --locked --extra dev python scripts/promote_image_digest.py \
+            --image-ref "$IMAGE_REF" \
+            --digest "$IMAGE_DIGEST" \
+            --commit-sha "$GITHUB_SHA" \
+            --workflow-ref "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --workflow-run-url "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --receipt evidence/service-image-receipt.json \
+            --sbom evidence/service-image-sbom.cdx.json \
+            --provenance evidence/service-image-provenance.json \
+            --verify-cosign \
+            --kustomize "$RUNNER_TEMP/bin/kustomize" \
+            --dispatch-ci-workflow "$DISPATCH_CI_WORKFLOW" \
+            --repo "$GITHUB_REPOSITORY"
 
   custom-scan:
     runs-on: ubuntu-latest
