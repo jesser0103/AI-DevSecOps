@@ -6,11 +6,13 @@ substitute for CI validation and does not claim that any real production
 cluster has been provisioned. Historical Phase 5 evidence remains in
 [`phase5-acceptance.md`](phase5-acceptance.md).
 
-Phase 6 is not complete. This record currently covers work item 1, automated
-in-cluster PolicyReport forwarding. Promotion gates, alert delivery, backup and
-DR, retention, rollback, and edge/scale work remain future work items; in
-particular, **no cluster-side alert is delivered** by this change. Failed Jobs
-and CronJob status are exposed for the alert rules owned by work item 3.
+Phase 6 is not complete. This record currently covers work item 1 (automated
+in-cluster PolicyReport forwarding) and work item 2 (GitOps promotion, drift,
+and rollback safety, except Argo CD status alerts, which are owned by work
+item 3). Alert delivery, backup and DR, retention, and edge/scale work remain
+future work items; in particular, **no cluster-side alert is delivered** by
+this change. Failed Jobs and CronJob status are exposed for the alert rules
+owned by work item 3.
 
 ## Work item 1: automated in-cluster PolicyReport forwarding (2026-12-20)
 
@@ -299,3 +301,161 @@ manual. Before an operator syncs it:
    configured interval and the next CronJob run uses it. Removing the subject's
    tenant membership or changing the signing configuration revokes access
    immediately.
+
+## Work item 2: GitOps promotion, drift, and rollback safety
+
+### Production readiness preflight (2026-12-20)
+
+`scripts/check_production_readiness.py` was implemented and verified against
+the rendered production overlay and its unit-test fixtures:
+
+- `kubectl kustomize deploy/kubernetes/overlays/production` rendered 22
+  documents. Running `python scripts/check_production_readiness.py <rendered>`
+  exited `1` with `ok: false` and `failure_count: 6`: two `ingress` failures
+  for `aida.example.com` in the TLS block and rule, and four `network_egress`
+  failures for the two `10.0.0.0/8` private egress placeholders (two rejected
+  as broader than the narrowed `/24` bound and two missing narrowed endpoint
+  rules). `external_secrets` and `in_cluster_data` passed for the current
+  ExternalSecret wiring and absence of in-cluster data components in the
+  production overlay.
+- A disposable rendered copy with the ingress host replaced by
+  `aida.prod.acme-corp.net` and the private egress CIDRs replaced by
+  `10.42.10.0/24` (TCP 5432) and `10.42.20.0/24` (TCP 443) exited `0` with
+  `ok: true`, `decision: "pass"`, `documents: 22`, and `failure_count: 0`.
+- `python -m pytest tests/test_check_production_readiness.py -q` passed 56
+  tests covering placeholder hosts and TLS configuration, ExternalSecret and
+  ClusterSecretStore references, key mappings and `dataFrom`, plaintext Secret
+  rejection, in-cluster PostgreSQL/object-store/backup rejection, broad or
+  invalid CIDRs, port and selector bounds, bounded failure output, and CLI
+  error handling that does not echo malformed manifest content.
+- `scripts/validate_manifests.py` continued to pass dev, staging, production,
+  Kyverno audit/enforce, and Argo CD validation, so the stricter preflight did
+  not break the existing placeholder production overlay CI gate.
+
+This is static manifest and fixture evidence only. It does not provision or
+prove a real production cluster, TLS Secret, `ClusterSecretStore`, managed
+PostgreSQL/S3, provider backups/PITR, or a restore drill. RPO/RTO and
+restore-drill approval remain operator-owned, and `aida-production` remains
+manual.
+
+### PolicyReport promotion gate (`kind` + unit tests, 2026-12-20)
+
+`scripts/check_policy_reports.py` was exercised against both `tests/test_check_policy_reports.py`
+and live `PolicyReport` resources (`wgpolicyk8s.io/v1alpha2`) on a disposable
+single-node `kind` cluster (`aida-phase6-work2`, Kubernetes v1.31.0 via `kind`
+v0.30.0 and Docker 29.9.3; CRD applied from the disposable `PolicyReport` fixture;
+kubectl client v1.37.1):
+
+- **Missing expected policies (empty live `PolicyReport` list):**
+  `kubectl get policyreport -n ai-devsecops-dev -o json | python scripts/check_policy_reports.py --namespace ai-devsecops-dev`
+  exited `1` with `ok: false`, `decision: "fail"`, `reports: 0`, and
+  `missing_policies: ["aida-image-provenance-audit", "aida-image-reference-audit", "aida-pod-security-audit", "aida-workload-baseline-audit"]`
+  at `2026-12-20T15:55:49Z`.
+- **Unaccepted failing report:** applied `PolicyReport/phase6-gate-fixture` in
+  `ai-devsecops-dev` (`pass: 3, fail: 1` on `aida-pod-security-audit`); the gate
+  exited `1` with `ok: false`, `unaccepted_results_total: 1`, and
+  `blocking_reasons: ["1 fail/warn result(s) were not validly accepted"]`.
+- **Accepted failing report with time-bound exception:** reran with
+  `--exceptions` (`owner: "platform-security"`,
+  `reason: "Controlled promotion-gate exception drill"`, `ticket: "SEC-602"`,
+  `expiry: "2027-01-31"`); the gate exited `0` with `ok: true`,
+  `decision: "pass"`, and `accepted_exceptions_total: 1`.
+- **Erroring report (fail-closed even with exceptions):** updated
+  `phase6-gate-fixture` to `error: 1` on `aida-image-provenance-audit` and ran
+  with the exceptions file; the gate exited `1` with `ok: false`,
+  `error_results_total: 1`, and
+  `blocking_reasons: ["1 policy result(s) returned error"]`.
+- **Clean passing report:** updated `phase6-gate-fixture` to `pass: 4, fail: 0, warn: 0, error: 0`
+  covering all four expected policies; the gate exited `0` with `ok: true`,
+  `decision: "pass"`, and zero exceptions, then deleted `phase6-gate-fixture`.
+  No Argo CD sync or production mutation occurred.
+
+### Post-publication digest-bump promotion workflow (2026-12-20; verified 2026-12-22)
+
+Added `scripts/promote_image_digest.py`, tests in
+`tests/test_promote_image_digest.py`, and the `promote-digest` job in
+`.github/workflows/ci.yml` (depending on `publish-image` outputs `image_ref` and
+`image_digest` on `main`):
+
+- **Simulated workflow & PR lifecycle (`pytest tests/test_promote_image_digest.py -q`):**
+  13 tests passed locally using mocked GitHub REST transports, a loopback
+  GitHub API HTTP server, and temporary overlays/git remotes. They verified
+  Cosign signature + all three attestation checks (`cyclonedx`,
+  `slsaprovenance`, `security-receipt`), signed `image` receipt tampering
+  rejection, updating all three overlays cleanly while preserving comments,
+  real single-commit branch creation and push to a bare remote
+  (`chore/promote-image-digest`), external `--overlays-root` `--dry-run`,
+  full `scripts/validate_manifests.py` subprocess validation of overlays,
+  Kyverno, and Argo CD through a pinned kustomize/kubectl wrapper, and
+  single-PR reconciliation: creating PR `#101` with `auto_merge: false` and
+  `production_auto_sync: false` plus one `workflow_dispatch` of `ci.yml` on the
+  promotion branch; rerun no-op while open with no extra push or dispatch;
+  in-place PR update for a newer digest with a fresh dispatch; no
+  reopening/duplication or dispatch after the PR is closed for the same digest;
+  and opening PR `#102` when a newer digest arrives. The end-to-end CLI test
+  against the loopback server confirmed the bearer token is never echoed to
+  stdout/stderr, PR creation/update payloads contain the digest marker, and the
+  API session received no `/merge` path or `PUT` request; no merge endpoint
+  exists in the client.
+- **Failure-path tests:** dispatch API HTTP `403` and invalid workflow ids fail
+  closed; malformed overlay YAML raises without echoing manifest content; the
+  generated PR body contains the digest marker and states that auto-merge is
+  disabled and production sync is manual.
+- **CI workflow assertions:** the `promote-digest` job downloads
+  `service-image-evidence-${{ github.sha }}` into `evidence`, passes `--receipt`,
+  `--sbom`, `--provenance`, `--verify-cosign`, and `--dispatch-ci-workflow`, and
+  has `actions: write`, `contents: write`, and `pull-requests: write`
+  permissions. When `DIGEST_PROMOTION_TOKEN` is unset, the script calls
+  `workflow_dispatch` on `ci.yml` for the promotion branch so the unguarded
+  `manifests` job runs while `publish-image`/`promote-digest` skip non-`main`
+  refs; a configured token relies on normal `pull_request` CI. CI
+  `on.push.paths-ignore` excludes the three overlay `kustomization.yaml` files
+  so merging a digest-bump PR cannot trigger a new image publication loop.
+- **Scope limitation:** these are local unit/simulation and static workflow
+  checks only; no live GitHub API, GHCR publication, or production sync was
+  performed in this verification. Live `publish-image -> promote-digest`
+  execution occurs on the next `main` push; the repository must allow GitHub
+  Actions to create pull requests when using `github.token`.
+
+### Image rollback drill on `kind` (2026-12-20)
+
+Performed on disposable cluster `aida-phase6-work2` (Kubernetes v1.31.0,
+`kind` v0.30.0, Docker 29.9.3; cluster deleted afterward with
+`kind delete cluster --name aida-phase6-work2`):
+
+1. **Baseline deployment at current signed `main` image:** pulled pinned images
+   into node `containerd` and deployed `deploy/kubernetes/overlays/dev`
+   (`ghcr.io/jesser0103/ai-devsecops@sha256:cbc91551b9ebca7e28db48cf4553cc5e9625ecd3f7cef5c9a13a941c6df4d0a3`
+   with `postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6`
+   and `versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158`)
+   after creating secrets with `deploy/kubernetes/bootstrap-secrets.sh`.
+   `StatefulSet/aida-postgres`, `StatefulSet/aida-object-store`, `Job/aida-migrate`,
+   `Job/aida-object-store-bucket`, `Deployment/aida-api` (`1/1`), and
+   `Deployment/aida-worker` (`1/1`) reached `Ready`/`Complete`; port-forward checks
+   to `svc/aida-api` returned `{"status":"ok"}` (`/healthz`) and
+   `{"status":"ready"}` (`/readyz`).
+2. **Reviewed overlay digest rollback:** ran
+   `python scripts/promote_image_digest.py --dry-run` on a disposable copy of
+   `deploy/kubernetes/overlays` targeting the previous signed `main` image
+   `ghcr.io/jesser0103/ai-devsecops@sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31`
+   (`auto_merge: false`, `production_auto_sync: false`), replaced immutable Jobs
+   `aida-migrate` and `aida-object-store-bucket` (mirroring Argo CD
+   `Force=true,Replace=true`), and applied `kubectl kustomize` output to
+   `ai-devsecops-dev`.
+3. **Post-rollback verification:** `job.batch/aida-migrate` (`Complete 1/1`, 8s)
+   and `job.batch/aida-object-store-bucket` (`Complete 1/1`, 14s) succeeded, and
+   `deployment.apps/aida-api` (`pod/aida-api-677d886d9b-mvvmp`, `1/1 Running`)
+   and `deployment.apps/aida-worker` (`pod/aida-worker-777bcb477d-dk8f9`,
+   `1/1 Running`) rolled cleanly onto
+   `sha256:6797418d4e8f9ddf544fba2d4a93c3d2538bcbe7cc9b21c21156e44c97145b31`.
+   Port-forwarding `svc/aida-api` returned `/healthz` = `{"status":"ok"}` and
+   `/readyz` = `{"status":"ready"}`.
+4. **Observed caveats:** `pod/aida-policy-report-forwarder-29963035-cskr5`
+   reported `CreateContainerConfigError` because the forwarder bootstrap Secret
+   was intentionally not created during this drill (and earlier images built before
+   Phase 6 work item 1 do not contain `scripts/forward_policy_reports.py`).
+   Additionally, database migrations are forward-only; here both signed images
+   shared a compatible Alembic schema, whereas rolling back across a breaking
+   schema migration requires restoring a verified database backup first.
+   Argo CD was not installed in this cluster; sync-policy enforcement remains
+   checked statically by `scripts/validate_manifests.py` and in Git.

@@ -1,7 +1,9 @@
 # Phase 6: Day-2 operations
 
-This guide covers the operational paths added in Phase 6, starting with the
-automated in-cluster PolicyReport forwarder. Kyverno PolicyReports and signed
+This guide covers the operational paths added in Phase 6: the automated
+in-cluster PolicyReport forwarder, post-publication image digest promotion, live
+PolicyReport promotion gating, production readiness preflight, and reviewed
+image rollback. Kyverno PolicyReports and signed
 receipts remain the system of record; rows forwarded into the security service
 are an operational index for the tenant dashboard, not portable proof.
 
@@ -192,6 +194,44 @@ script arguments or logs. Override defaults with `AIDA_FORWARDER_SUBJECT`,
   HS256 tokens and requires restarting the API/worker after updating the
   Secret).
 
+## Production promotion preflight
+
+Before syncing `aida-production`, run the read-only readiness preflight against
+the rendered production overlay:
+
+```bash
+python scripts/check_production_readiness.py
+# Or render explicitly (kustomize must be on PATH):
+kustomize build deploy/kubernetes/overlays/production \
+  | python scripts/check_production_readiness.py -
+```
+
+The command never contacts a cluster or triggers Argo CD. It writes one JSON
+summary to stdout, bounded failure lines to stderr, and exits `0` only when
+every check passes. Unreadable or invalid input fails closed with
+`check: "input"` and exit `1`.
+
+| Check | Requirement |
+|---|---|
+| `ingress` | Exactly one Ingress. Every rule host is a concrete lowercase DNS name covered by a TLS block, and each TLS block has a valid non-placeholder `secretName`. Placeholder or reserved names such as `aida.example.com`, `aida-staging.example.com`, `example.net`, `*.test`, `*.invalid`, `placeholder`, `todo`, and template markers are rejected. |
+| `external_secrets` | No plaintext `Secret` resources. Exactly `ExternalSecret/aida-service-secrets` and `ExternalSecret/aida-policy-report-forwarder`; both reference `ClusterSecretStore/aida-secrets`, target a Secret of the same name, and map explicit, distinct, non-placeholder remote keys through `spec.data` (no `dataFrom`). The service ExternalSecret must map all three service keys; the forwarder must map exactly `AIDA_API_URL`, `AIDA_TENANT`, and `AIDA_API_TOKEN`. |
+| `in_cluster_data` | No resource named for or labeled as an in-cluster PostgreSQL, object-store, or backup component, and no workload container using an in-cluster data/backup image marker (`postgres`, `versitygw`, `minio`). |
+| `network_egress` | Required policies `aida-default-deny`, `aida-app-egress`, and `aida-policy-report-forwarder-egress` remain present. Every egress rule declares explicit ports (no `endPort` ranges) and destinations, and peer selectors cannot be empty or broad. `aida-app-egress` must include narrowed private endpoint rules for TCP `5432` and `443` with CIDRs `/24` or narrower; public rules allow only TCP `22`/`443`, and `0.0.0.0/0` must exclude `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and `169.254.0.0/16`. Private CIDRs must fit one private range without recreating it, may allow only TCP `5432`/`443`, and must not overlap link-local/metadata addresses. The forwarder Kubernetes API route must remain a private single-host `/32` on TCP `443`. |
+
+The checked-in production overlay intentionally fails this preflight: it still
+contains the `aida.example.com` ingress placeholder and the two broad
+`10.0.0.0/8` egress placeholders. Replace the host and both endpoint CIDRs with
+reviewed production values, provision the TLS Secret and
+`ClusterSecretStore`, and confirm the updated overlay exits `0`. Unit tests
+cover both sides: the repository placeholder values are rejected and a fully
+replaced test configuration is accepted.
+
+The preflight verifies manifests only. It cannot prove that the TLS Secret,
+`ClusterSecretStore`, managed PostgreSQL/S3, or provider backups/PITR exist,
+nor that a restore drill succeeded. Manual operator approval for RPO/RTO and
+the restore drill is still required before any manual sync of
+`aida-production`; never auto-sync or auto-merge production changes.
+
 ## Operating and troubleshooting
 
 Inspect forwarder status without dumping Secret data:
@@ -258,3 +298,166 @@ Common failures:
 - Do not copy the forwarder Secret into another namespace or widen its RBAC.
   The forwarder ServiceAccount intentionally cannot read Secrets or list
   PolicyReports in other namespaces.
+
+## Post-publication image digest promotion
+
+After `publish-image` pushes, signs, and attests a new `main` container image in
+`.github/workflows/ci.yml`, the `promote-digest` job runs
+`scripts/promote_image_digest.py`:
+
+1. Downloads `service-image-evidence-<commit-sha>` with
+   `actions/download-artifact` (`service-image-sbom.cdx.json`,
+   `service-image-provenance.json`, and `service-image-receipt.json`) and verifies
+   both the keyless Cosign signature/attestations (`cyclonedx`, `slsaprovenance`,
+   and `https://ai-devsecops.dev/attestations/security-receipt/v1` from
+   `.github/workflows/ci.yml@refs/heads/main`) and the image security receipt
+   (the same checks as `python -m security_py.receipts.image verify`).
+2. Rewrites `images[].digest` across `deploy/kubernetes/overlays/dev`,
+   `deploy/kubernetes/overlays/staging`, and
+   `deploy/kubernetes/overlays/production` in a single commit on branch
+   `chore/promote-image-digest`, then runs `scripts/validate_manifests.py`
+   before pushing.
+3. Reconciles at most one pull request to `main` using an embedded digest marker
+   (`<!-- aida-image-digest: sha256:... -->`):
+   - if an open PR already targets the exact digest, reruns are a no-op;
+   - if an open PR targets an older digest, the existing PR branch and body are
+     updated in place rather than opening a duplicate PR;
+   - if a closed (or non-merged dismissed) PR already exists for the exact same
+     digest, it is never reopened or duplicated until a new digest is
+     published;
+   - auto-merge and production Argo CD auto-sync are never enabled.
+
+Repository token behavior: `promote-digest` uses
+`secrets.DIGEST_PROMOTION_TOKEN` when configured. In that case GitHub triggers
+`pull_request` CI on the opened/updated promotion branch automatically. When
+the secret is not configured, the job falls back to `github.token`; because
+`GITHUB_TOKEN` events cannot trigger `pull_request` workflows, the script calls
+the GitHub REST API `workflow_dispatch` endpoint for `ci.yml` on
+`chore/promote-image-digest` (requiring the job's `actions: write` permission
+and a repository that allows GitHub Actions to create pull requests). That
+dispatched CI run executes the `manifests` gate and the other CI jobs;
+`publish-image` and `promote-digest` skip non-`main` refs. Always verify the
+`manifests`, Kyverno, and overlay checks are green on the promotion PR before
+merging. The REST client never calls a pull-request merge endpoint. CI dispatch
+happens before a PR is created or its body marker is updated, so a dispatch
+failure leaves the PR absent or not yet marked current and a rerun retries it.
+The `promote-digest` job uses a non-cancelling concurrency group to serialize
+concurrent publications and prevent duplicate PR creation races.
+
+Overlay-only changes are excluded from the CI `push` trigger with
+`on.push.paths-ignore` for the three overlay `kustomization.yaml` files, so
+merging a digest-bump PR does not republish the image and start another
+promotion loop. Pull requests still run CI, and code or policy changes to
+`main` still publish and promote a new digest. Production sync remains manual.
+
+To preview which overlays would change locally without modifying files, pushing,
+or opening a PR (manifest validation runs against a temporary copy):
+
+```bash
+python scripts/promote_image_digest.py \
+  --image-ref "ghcr.io/jesser0103/ai-devsecops@sha256:<digest>" \
+  --commit-sha "<40-char-commit-sha>" \
+  --dry-run
+```
+
+## Live PolicyReport promotion gate
+
+Before promoting `aida-policies-enforce` or manually syncing `aida-production`,
+run the read-only promotion gate in `scripts/check_policy_reports.py`:
+
+```bash
+# Inside a cluster with forwarder/reader RBAC:
+python scripts/check_policy_reports.py --from-cluster --namespace ai-devsecops-staging
+
+# Or from kubectl output for any target namespace:
+kubectl get policyreport -n ai-devsecops-staging -o json \
+  | python scripts/check_policy_reports.py --namespace ai-devsecops-staging
+```
+
+The gate fails closed (exits `1`) when:
+
+- any default expected policy (`aida-image-provenance-audit`,
+  `aida-image-reference-audit`, `aida-pod-security-audit`,
+  `aida-workload-baseline-audit`) is missing from reported results;
+- any in-scope report is malformed or duplicated, or contains a `result: error`
+  entry (errors cannot be suppressed with exceptions); reports excluded by the
+  selected `--namespace` filter are counted in `filtered_reports`;
+- any `fail` or `warn` entry lacks a matching, non-expired exception entry.
+
+To accept a reviewed staging `fail` or `warn` temporarily, pass `--exceptions`:
+
+```json
+{
+  "exceptions": [
+    {
+      "kind": "PolicyReport",
+      "namespace": "ai-devsecops-staging",
+      "report": "aida-pod-example",
+      "policy": "aida-pod-security-audit",
+      "rule": "validation",
+      "owner": "platform-security",
+      "reason": "Tracked remediation window",
+      "ticket": "SEC-602",
+      "expiry": "2027-01-31"
+    }
+  ]
+}
+```
+
+Expiry dates are inclusive in UTC (`YYYY-MM-DD`). Save the single-line JSON
+summary written to stdout with the promotion record; `check_policy_reports.py`
+is read-only and never syncs Argo CD or modifies cluster state. Argo CD status
+alerting rules (`OutOfSync`, failed sync, degraded/unknown health, and unexpected
+production auto-sync) are delivered in Phase 6 work item 3.
+
+## Reviewed rollback procedure
+
+Rollback returns the overlays to the **previous signed, attested image digest**
+(never a mutable tag) through a reviewed Git change and manual Argo CD sync:
+
+1. **Check database compatibility first.** Alembic migrations under
+   `src/security_py/migrations` are **forward-only**. Verify whether the target
+   previous digest is compatible with the live database schema. If an
+   incompatible forward migration has already run, restore PostgreSQL from a
+   verified backup (`pg_restore` / managed provider PITR; see
+   [`phase5-kubernetes.md`](phase5-kubernetes.md#postgresql-backups) and
+   [`phase4-service.md`](phase4-service.md#phase-4-limitations)) before downgrading
+   application pods.
+2. **Verify the previous image and update overlays in a PR:**
+
+   ```bash
+   cosign verify \
+     --certificate-identity "https://github.com/jesser0103/AI-DevSecOps/.github/workflows/ci.yml@refs/heads/main" \
+     --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+     "ghcr.io/jesser0103/ai-devsecops@sha256:<previous-digest>"
+   ```
+
+   Open a reviewed PR that restores the `ghcr.io/jesser0103/ai-devsecops`
+   `images[].digest` entry to the previous signed digest in
+   `deploy/kubernetes/overlays/{dev,staging,production}`. You can run
+   `python scripts/promote_image_digest.py --image-ref "ghcr.io/jesser0103/ai-devsecops@sha256:<previous-digest>" --commit-sha "<previous-main-sha>" --dry-run`
+   first to confirm the affected files; `--dry-run` validates a temporary copy
+   and does not modify overlays. Because the default promotion branch already
+   has closed PRs for earlier digests, create the rollback PR manually or via a
+   distinct `--head-branch` (for example `chore/rollback-image-digest`) rather
+   than relying on the default closed-PR suppression path. Review the diff
+   across `deploy/kubernetes/overlays/{dev,staging,production}` (and confirm the
+   target digest satisfies `PolicyReportForwarder` / workload expectations if
+   those components are enabled), wait for green CI checks, and merge the
+   rollback PR.
+3. **Sync and verify health.** Let Argo CD reconcile non-production or sync
+   `aida-production` manually. Notice that `Job/aida-migrate` and
+   `Job/aida-object-store-bucket` carry `Force=true,Replace=true` annotations so
+   Argo CD replaces immutable Job templates when the digest changes (when
+   applying directly via `kubectl`, delete and recreate those Jobs before
+   `kubectl apply`):
+
+   ```bash
+   argocd app sync aida-production
+   argocd app wait aida-production --health
+   kubectl rollout status deployment/aida-api -n ai-devsecops-prod
+   kubectl rollout status deployment/aida-worker -n ai-devsecops-prod
+   ```
+
+   Confirm `/healthz`, `/readyz`, worker health, and PolicyReports on the restored
+   signed digest before resuming normal promotions.
