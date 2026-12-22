@@ -15,7 +15,7 @@ components:
 images:
   - name: ghcr.io/jesser0103/ai-devsecops
     newName: ghcr.io/jesser0103/ai-devsecops
-    digest: sha256:cbc91551b9ebca7e28db48cf4553cc5e9625ecd3f7cef5c9a13a941c6df4d0a3
+    digest: sha256:a7a824a3aa1838a871710508baca22399cb13defd4da0b1391c720f0b34071e9
 
 replicas:
   - name: aida-api
