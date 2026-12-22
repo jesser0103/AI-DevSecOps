@@ -85,6 +85,11 @@ def _fake_github_transport(state: dict[str, Any]) -> httpx.MockTransport:
         ):
             payload = json.loads(request.content.decode("utf-8"))
             state["requests"].append(("POST", path, payload))
+            if state.get("dispatch_failures", 0) > 0:
+                state["dispatch_failures"] -= 1
+                return httpx.Response(
+                    403, json={"message": "Resource not accessible by integration"}
+                )
             state.setdefault("dispatches", []).append(payload["ref"])
             return httpx.Response(204)
 
@@ -428,6 +433,10 @@ def test_cli_dry_run_validates_overlays_and_rejects_bad_inputs(
     repo_root, overlays_root = _copy_overlays(tmp_path)
     image_ref = f"{promoter.DEFAULT_IMAGE_NAME}@{NEW_DIGEST}"
     receipt_path, sbom, provenance = _write_verified_evidence(tmp_path, image_ref=image_ref)
+    original_overlays = {
+        env: (overlays_root / env / "kustomization.yaml").read_text(encoding="utf-8")
+        for env in ("dev", "staging", "production")
+    }
 
     exit_code = promoter.main(
         [
@@ -455,6 +464,8 @@ def test_cli_dry_run_validates_overlays_and_rejects_bad_inputs(
     assert payload["auto_merge"] is False
     assert payload["production_auto_sync"] is False
     assert len(payload["changed_files"]) == 3
+    for env, original in original_overlays.items():
+        assert (overlays_root / env / "kustomization.yaml").read_text(encoding="utf-8") == original
 
     bad_exit = promoter.main(
         [
@@ -485,6 +496,10 @@ def test_cli_dry_run_validates_overlays_and_rejects_bad_inputs(
             f"    digest: {OLD_DIGEST}\n",
             encoding="utf-8",
         )
+    external_before = {
+        env: (external_overlays / env / "kustomization.yaml").read_text(encoding="utf-8")
+        for env in ("dev", "staging", "production")
+    }
     ext_exit = promoter.main(
         [
             "--image-ref",
@@ -503,6 +518,79 @@ def test_cli_dry_run_validates_overlays_and_rejects_bad_inputs(
     ext_payload = json.loads(capsys.readouterr().out)
     assert ext_payload["action"] == "dry-run-updated"
     assert len(ext_payload["changed_files"]) == 3
+    for env, original in external_before.items():
+        assert (external_overlays / env / "kustomization.yaml").read_text(
+            encoding="utf-8"
+        ) == original
+
+
+def test_cli_dry_run_validates_a_disposable_copy_without_mutating_overlays(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo_root, overlays_root = _copy_overlays(tmp_path)
+    calls: list[tuple[Path, Path, str]] = []
+
+    def fake_validate(repo: Path, overlays: Path, kustomize: str) -> None:
+        calls.append((repo, overlays, kustomize))
+        assert overlays.resolve() != overlays_root.resolve()
+        assert NEW_DIGEST in (overlays / "dev" / "kustomization.yaml").read_text(encoding="utf-8")
+        assert OLD_DIGEST in (overlays_root / "dev" / "kustomization.yaml").read_text(
+            encoding="utf-8"
+        )
+
+    monkeypatch.setattr(promoter, "_run_manifest_validator", fake_validate)
+    code = promoter.main(
+        [
+            "--image-ref",
+            f"{promoter.DEFAULT_IMAGE_NAME}@{NEW_DIGEST}",
+            "--commit-sha",
+            COMMIT_SHA,
+            "--repo-root",
+            str(repo_root),
+            "--overlays-root",
+            str(overlays_root),
+            "--kustomize",
+            "synthetic-kustomize",
+            "--dry-run",
+        ]
+    )
+    assert code == 0
+    assert len(calls) == 1
+    assert calls[0][0] == repo_root
+    assert calls[0][2] == "synthetic-kustomize"
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["action"] == "dry-run-updated"
+    assert OLD_DIGEST in (overlays_root / "dev" / "kustomization.yaml").read_text(encoding="utf-8")
+
+
+def test_commit_and_push_rejects_overlay_paths_outside_repo_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("images: []\n", encoding="utf-8")
+    git_calls: list[str] = []
+    monkeypatch.setattr(promoter, "_run_git", lambda *_args: git_calls.append("called") or "")
+
+    with pytest.raises(promoter.ImagePromotionError, match="outside repository root"):
+        promoter.commit_and_push_overlay_branch(
+            repo_root=repo_root,
+            changed_files=[outside],
+            branch_name="chore/promote-image-digest",
+            digest=NEW_DIGEST,
+            commit_sha=COMMIT_SHA,
+        )
+    assert git_calls == []
+
+
+def test_missing_manifest_validator_fails_closed(tmp_path: Path) -> None:
+    repo_root, overlays_root = _copy_overlays(tmp_path)
+    with pytest.raises(promoter.ImagePromotionError, match="Manifest validator not found"):
+        promoter._run_manifest_validator(repo_root, overlays_root, "kustomize")
 
 
 def test_repo_overlays_still_pass_validate_manifests_after_simulated_digest_bump(
@@ -645,6 +733,10 @@ def test_ci_workflow_defines_post_publish_promote_digest_without_auto_merge() ->
     assert "refs/heads/main" in jobs["publish-image"]["if"]
     assert promote["needs"] == ["publish-image"]
     assert "refs/heads/main" in promote["if"]
+    assert promote["concurrency"] == {
+        "group": "promote-image-digest",
+        "cancel-in-progress": False,
+    }
     assert promote["permissions"] == {
         "actions": "write",
         "contents": "write",
@@ -895,6 +987,70 @@ def test_cli_end_to_end_simulated_publication_against_local_github_api(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_dispatch_failure_keeps_pr_retryable_for_create_and_update(
+    tmp_path: Path,
+) -> None:
+    repo_root, overlays_root = _copy_overlays(tmp_path)
+    state: dict[str, Any] = {
+        "pulls": [],
+        "next_number": 301,
+        "requests": [],
+        "dispatch_failures": 1,
+    }
+    pushes: list[dict[str, Any]] = []
+
+    def fake_push(**kwargs: Any) -> None:
+        pushes.append(kwargs)
+
+    def run(digest: str, *, validate_manifests: bool = False) -> promoter.PromotionOutcome:
+        with _client(state) as client:
+            return promoter.reconcile_digest_promotion(
+                repo_root=repo_root,
+                overlays_root=overlays_root,
+                image_name=promoter.DEFAULT_IMAGE_NAME,
+                image_ref=f"{promoter.DEFAULT_IMAGE_NAME}@{digest}",
+                digest=digest,
+                commit_sha=COMMIT_SHA,
+                workflow_ref=WORKFLOW_REF,
+                workflow_run_url=None,
+                github_client=client,
+                validate_manifests=validate_manifests,
+                dispatch_ci_workflow="ci.yml",
+                push_fn=fake_push,
+            )
+
+    with pytest.raises(promoter.ImagePromotionError, match="HTTP 403"):
+        run(NEW_DIGEST)
+    assert state["pulls"] == []
+    assert "dispatches" not in state
+    assert len(pushes) == 1
+
+    # The next workflow run starts from main's unchanged overlays and retries both steps.
+    promoter.update_overlay_digests(overlays_root, digest=OLD_DIGEST, write=True)
+    created = run(NEW_DIGEST)
+    assert created.action == "created"
+    assert created.pr_number == 301
+    assert len(state["pulls"]) == 1
+    assert state["dispatches"] == ["chore/promote-image-digest"]
+    assert promoter.extract_digest_marker(state["pulls"][0]["body"]) == NEW_DIGEST
+    assert len(pushes) == 2
+
+    # An in-place update must not rewrite the PR body marker until dispatch succeeds.
+    state["dispatch_failures"] = 1
+    promoter.update_overlay_digests(overlays_root, digest=OLD_DIGEST, write=True)
+    with pytest.raises(promoter.ImagePromotionError, match="HTTP 403"):
+        run(NEXT_DIGEST)
+    assert promoter.extract_digest_marker(state["pulls"][0]["body"]) == NEW_DIGEST
+    assert len(state["dispatches"]) == 1
+
+    promoter.update_overlay_digests(overlays_root, digest=OLD_DIGEST, write=True)
+    updated = run(NEXT_DIGEST)
+    assert updated.action == "updated"
+    assert updated.pr_number == 301
+    assert promoter.extract_digest_marker(state["pulls"][0]["body"]) == NEXT_DIGEST
+    assert len(state["dispatches"]) == 2
 
 
 def test_dispatch_failure_is_fail_closed_and_rejects_invalid_workflow_id() -> None:

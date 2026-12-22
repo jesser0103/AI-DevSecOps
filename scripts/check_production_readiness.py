@@ -397,8 +397,8 @@ def _check_external_secrets(documents: Sequence[Document], failures: list[Failur
                     "must map only AIDA_API_URL, AIDA_TENANT, and AIDA_API_TOKEN",
                     failures,
                 )
-            if len(set(mapped.values())) != len(mapped):
-                _external_secret_key_failure(name, "must use distinct remote keys", failures)
+        if len(set(mapped.values())) != len(mapped):
+            _external_secret_key_failure(name, "must use distinct remote keys", failures)
 
 
 def _check_in_cluster_data(documents: Sequence[Document], failures: list[Failure]) -> None:

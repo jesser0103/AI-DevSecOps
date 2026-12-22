@@ -338,7 +338,11 @@ and a repository that allows GitHub Actions to create pull requests). That
 dispatched CI run executes the `manifests` gate and the other CI jobs;
 `publish-image` and `promote-digest` skip non-`main` refs. Always verify the
 `manifests`, Kyverno, and overlay checks are green on the promotion PR before
-merging. The REST client never calls a pull-request merge endpoint.
+merging. The REST client never calls a pull-request merge endpoint. CI dispatch
+happens before a PR is created or its body marker is updated, so a dispatch
+failure leaves the PR absent or not yet marked current and a rerun retries it.
+The `promote-digest` job uses a non-cancelling concurrency group to serialize
+concurrent publications and prevent duplicate PR creation races.
 
 Overlay-only changes are excluded from the CI `push` trigger with
 `on.push.paths-ignore` for the three overlay `kustomization.yaml` files, so
@@ -346,7 +350,8 @@ merging a digest-bump PR does not republish the image and start another
 promotion loop. Pull requests still run CI, and code or policy changes to
 `main` still publish and promote a new digest. Production sync remains manual.
 
-To preview overlay updates locally without pushing or opening a PR:
+To preview which overlays would change locally without modifying files, pushing,
+or opening a PR (manifest validation runs against a temporary copy):
 
 ```bash
 python scripts/promote_image_digest.py \
@@ -374,8 +379,9 @@ The gate fails closed (exits `1`) when:
 - any default expected policy (`aida-image-provenance-audit`,
   `aida-image-reference-audit`, `aida-pod-security-audit`,
   `aida-workload-baseline-audit`) is missing from reported results;
-- any report is malformed, excluded, or contains a `result: error` entry (errors
-  cannot be suppressed with exceptions);
+- any in-scope report is malformed or duplicated, or contains a `result: error`
+  entry (errors cannot be suppressed with exceptions); reports excluded by the
+  selected `--namespace` filter are counted in `filtered_reports`;
 - any `fail` or `warn` entry lacks a matching, non-expired exception entry.
 
 To accept a reviewed staging `fail` or `warn` temporarily, pass `--exceptions`:
@@ -424,17 +430,21 @@ Rollback returns the overlays to the **previous signed, attested image digest**
      --certificate-identity "https://github.com/jesser0103/AI-DevSecOps/.github/workflows/ci.yml@refs/heads/main" \
      --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
      "ghcr.io/jesser0103/ai-devsecops@sha256:<previous-digest>"
-
-   python scripts/promote_image_digest.py \
-     --image-ref "ghcr.io/jesser0103/ai-devsecops@sha256:<previous-digest>" \
-     --commit-sha "<previous-main-sha>" \
-     --dry-run
    ```
 
-   Review the diff across `deploy/kubernetes/overlays/{dev,staging,production}`
-   (and confirm the target digest satisfies `PolicyReportForwarder` / workload
-   expectations if those components are enabled), wait for green CI checks, and
-   merge the rollback PR.
+   Open a reviewed PR that restores the `ghcr.io/jesser0103/ai-devsecops`
+   `images[].digest` entry to the previous signed digest in
+   `deploy/kubernetes/overlays/{dev,staging,production}`. You can run
+   `python scripts/promote_image_digest.py --image-ref "ghcr.io/jesser0103/ai-devsecops@sha256:<previous-digest>" --commit-sha "<previous-main-sha>" --dry-run`
+   first to confirm the affected files; `--dry-run` validates a temporary copy
+   and does not modify overlays. Because the default promotion branch already
+   has closed PRs for earlier digests, create the rollback PR manually or via a
+   distinct `--head-branch` (for example `chore/rollback-image-digest`) rather
+   than relying on the default closed-PR suppression path. Review the diff
+   across `deploy/kubernetes/overlays/{dev,staging,production}` (and confirm the
+   target digest satisfies `PolicyReportForwarder` / workload expectations if
+   those components are enabled), wait for green CI checks, and merge the
+   rollback PR.
 3. **Sync and verify health.** Let Argo CD reconcile non-production or sync
    `aida-production` manually. Notice that `Job/aida-migrate` and
    `Job/aida-object-store-bucket` carry `Force=true,Replace=true` annotations so

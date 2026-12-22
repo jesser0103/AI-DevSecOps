@@ -297,12 +297,13 @@ def normalize_gate_documents(
     payload: Any,
     *,
     namespaces: frozenset[str] | None = None,
+    seen: set[tuple[str, str | None, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], int]:
     """Normalize reports, returning invalid documents and filtered count."""
     reports: list[dict[str, Any]] = []
     invalid: list[str] = []
     filtered = 0
-    seen: set[tuple[str, str | None, str]] = set()
+    seen_reports = seen if seen is not None else set()
     for index, document in enumerate(iter_documents(payload)):
         try:
             report = normalize_report(document)
@@ -315,10 +316,10 @@ def normalize_gate_documents(
             filtered += 1
             continue
         report_key = (report["kind"], report["namespace"], report["name"])
-        if report_key in seen:
+        if report_key in seen_reports:
             invalid.append(f"document[{index}]: duplicate report key")
             continue
-        seen.add(report_key)
+        seen_reports.add(report_key)
         reports.append(report)
     return reports, invalid, filtered
 
@@ -587,11 +588,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 namespaces=namespaces,
             )
         else:
+            seen_reports: set[tuple[str, str | None, str]] = set()
             for source in args.inputs or ["-"]:
                 payload = _load_json_source(source)
                 source_reports, source_invalid, source_filtered = normalize_gate_documents(
                     payload,
                     namespaces=namespaces,
+                    seen=seen_reports,
                 )
                 reports.extend(source_reports)
                 invalid.extend(source_invalid)

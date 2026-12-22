@@ -499,6 +499,9 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    concurrency:
+      group: promote-image-digest
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       actions: write

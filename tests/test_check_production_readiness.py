@@ -477,6 +477,18 @@ def test_required_network_policies_are_enforced() -> None:
             "must use distinct remote keys",
         ),
         (
+            lambda documents: _external_secret(documents, "aida-service-secrets")["spec"]["data"][
+                1
+            ]["remoteRef"].update(
+                {
+                    "key": _external_secret(documents, "aida-service-secrets")["spec"]["data"][0][
+                        "remoteRef"
+                    ]["key"]
+                }
+            ),
+            "must use distinct remote keys",
+        ),
+        (
             lambda documents: _external_secret(documents, "aida-service-secrets")["spec"].update(
                 {"target": {"name": "other-secret"}}
             ),

@@ -354,6 +354,29 @@ def test_summary_detail_lists_are_bounded_but_totals_are_complete() -> None:
     assert "unaccepted_results_total" in json.dumps(summary)
 
 
+def test_duplicate_reports_across_input_files_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    report = _report(
+        _result("aida-pod-security-audit"),
+        _result("aida-workload-baseline-audit"),
+    )
+    first = tmp_path / "first.json"
+    second = tmp_path / "second.json"
+    first.write_text(json.dumps(report), encoding="utf-8")
+    second.write_text(json.dumps(report), encoding="utf-8")
+    args = [arg for policy in EXPECTED for arg in ("--expected-policy", policy)]
+
+    exit_code = gate.main([str(first), str(second), *args])
+    assert exit_code == 1
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["ok"] is False
+    assert summary["reports"] == 1
+    assert summary["invalid_reports_total"] == 1
+    assert any("invalid or duplicated" in reason for reason in summary["blocking_reasons"])
+
+
 def test_cli_reads_files_stdin_and_cluster_with_expected_exit_codes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

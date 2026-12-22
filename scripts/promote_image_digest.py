@@ -21,8 +21,10 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -375,7 +377,12 @@ def update_overlay_digests(
         path = overlays_root / env / "kustomization.yaml"
         if not path.is_file():
             raise ImagePromotionError(f"Overlay kustomization file does not exist: '{path}'")
-        original = path.read_text(encoding="utf-8")
+        try:
+            original = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise ImagePromotionError(
+                f"Cannot read overlay kustomization '{path}': {type(exc).__name__}"
+            ) from None
         updated, old_digest = _rewrite_kustomization_digest(
             original,
             image_name=image_name,
@@ -391,7 +398,12 @@ def update_overlay_digests(
 
     if write:
         for path, content in pending_writes:
-            path.write_text(content, encoding="utf-8")
+            try:
+                path.write_text(content, encoding="utf-8")
+            except OSError as exc:
+                raise ImagePromotionError(
+                    f"Cannot write overlay kustomization '{path}': {type(exc).__name__}"
+                ) from None
 
     return OverlayUpdateResult(
         digest=digest,
@@ -480,7 +492,12 @@ class GitHubPullRequestClient:
                 f"GitHub API {method} {path} returned HTTP {response.status_code}: "
                 f"{response.text[:300]}"
             )
-        return response.json()
+        try:
+            return response.json()
+        except ValueError:
+            raise ImagePromotionError(
+                f"GitHub API {method} {path} returned a non-JSON response"
+            ) from None
 
     def list_branch_pulls(
         self,
@@ -576,13 +593,16 @@ class GitHubPullRequestClient:
 
 
 def _run_git(repo_root: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=repo_root,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        raise ImagePromotionError(f"git {' '.join(args)} failed: {type(exc).__name__}") from None
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"git {' '.join(args)} failed").strip()
         raise ImagePromotionError(f"git {' '.join(args)} failed: {detail[:300]}")
@@ -612,10 +632,15 @@ def commit_and_push_overlay_branch(
     if not changed_files:
         raise ImagePromotionError("No changed overlay files to commit")
 
+    relative_files: list[str] = []
+    for path in changed_files:
+        try:
+            relative_files.append(path.resolve().relative_to(repo_root.resolve()).as_posix())
+        except ValueError:
+            raise ImagePromotionError(
+                f"Changed overlay is outside repository root: '{path}'"
+            ) from None
     _run_git(repo_root, "checkout", "-B", branch_name)
-    relative_files = [
-        path.resolve().relative_to(repo_root.resolve()).as_posix() for path in changed_files
-    ]
     _run_git(repo_root, "add", "--", *relative_files)
     _run_git(
         repo_root,
@@ -632,30 +657,71 @@ def commit_and_push_overlay_branch(
 def _run_manifest_validator(repo_root: Path, overlays_root: Path, kustomize_bin: str) -> None:
     validator_script = repo_root / "scripts" / "validate_manifests.py"
     if not validator_script.is_file():
-        return
+        raise ImagePromotionError(f"Manifest validator not found: '{validator_script}'")
     kubernetes_root = overlays_root.parent
     deploy_root = kubernetes_root.parent
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(validator_script),
-            "--kustomize",
-            kustomize_bin,
-            "--kubernetes-root",
-            str(kubernetes_root),
-            "--kyverno-root",
-            str(deploy_root / "kyverno"),
-            "--argocd-root",
-            str(deploy_root / "argocd"),
-        ],
-        cwd=repo_root,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(validator_script),
+                "--kustomize",
+                kustomize_bin,
+                "--kubernetes-root",
+                str(kubernetes_root),
+                "--kyverno-root",
+                str(deploy_root / "kyverno"),
+                "--argocd-root",
+                str(deploy_root / "argocd"),
+            ],
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        raise ImagePromotionError(
+            f"Failed to invoke manifest validator: {type(exc).__name__}"
+        ) from None
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "validate_manifests failed").strip()
         raise ImagePromotionError(f"Manifest validation failed after digest update: {detail[:400]}")
+
+
+def _validate_preview_manifests(
+    *,
+    repo_root: Path,
+    overlays_root: Path,
+    image_name: str,
+    digest: str,
+    kustomize_bin: str,
+) -> None:
+    """Validate updated overlays in a temporary copy without touching the source tree."""
+    deploy_root = overlays_root.parent.parent
+    temp_root: Path | None = None
+    try:
+        temp_root = Path(tempfile.mkdtemp(prefix="aida-promote-preview-"))
+        temp_deploy = temp_root / "deploy"
+        shutil.copytree(overlays_root.parent, temp_deploy / "kubernetes")
+        for component in ("kyverno", "argocd"):
+            source = deploy_root / component
+            if source.is_dir():
+                shutil.copytree(source, temp_deploy / component)
+        temp_overlays_root = temp_deploy / "kubernetes" / "overlays"
+        update_overlay_digests(
+            temp_overlays_root,
+            image_name=image_name,
+            digest=digest,
+            write=True,
+        )
+        _run_manifest_validator(repo_root, temp_overlays_root, kustomize_bin)
+    except OSError as exc:
+        raise ImagePromotionError(
+            f"Unable to prepare temporary overlay preview for validation: {type(exc).__name__}"
+        ) from None
+    finally:
+        if temp_root is not None:
+            shutil.rmtree(temp_root, ignore_errors=True)
 
 
 def reconcile_digest_promotion(
@@ -771,9 +837,9 @@ def reconcile_digest_promotion(
     workflow_id = dispatch_ci_workflow.strip() if dispatch_ci_workflow else ""
     if open_pr is not None:
         number = int(open_pr["number"])
-        updated_pr = github_client.update_pull(number, title=title, body=body)
         if workflow_id:
             github_client.dispatch_workflow(workflow_id=workflow_id, ref=head_branch)
+        updated_pr = github_client.update_pull(number, title=title, body=body)
         return PromotionOutcome(
             action="updated",
             digest=digest,
@@ -785,14 +851,14 @@ def reconcile_digest_promotion(
             changed_files=changed_rel,
         )
 
+    if workflow_id:
+        github_client.dispatch_workflow(workflow_id=workflow_id, ref=head_branch)
     created_pr = github_client.create_pull(
         title=title,
         body=body,
         head_branch=head_branch,
         base_branch=base_branch,
     )
-    if workflow_id:
-        github_client.dispatch_workflow(workflow_id=workflow_id, ref=head_branch)
     return PromotionOutcome(
         action="created",
         digest=digest,
@@ -880,10 +946,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 overlays_root,
                 image_name=args.image_name,
                 digest=digest,
-                write=True,
+                write=False,
             )
             if not args.skip_manifest_validation and preview.changed_files:
-                _run_manifest_validator(repo_root, overlays_root, args.kustomize)
+                _validate_preview_manifests(
+                    repo_root=repo_root,
+                    overlays_root=overlays_root,
+                    image_name=args.image_name,
+                    digest=digest,
+                    kustomize_bin=args.kustomize,
+                )
             outcome = PromotionOutcome(
                 action="dry-run-updated" if preview.changed_files else "already-current",
                 digest=digest,
