@@ -499,6 +499,11 @@ rules and delivery remain in work item 3.
 
 #### 2. GitOps promotion, drift, and rollback safety
 
+**Status (2026-12-20):** Implemented (except Argo CD status alerts, tracked in
+work item 3 below). Evidence is recorded in
+[`docs/phase6-acceptance.md`](docs/phase6-acceptance.md) and procedures in
+[`docs/phase6-operations.md`](docs/phase6-operations.md).
+
 - Add an automated post-publication workflow that verifies the new signed
   `main` image (signature, SBOM, provenance, and image security receipt),
   updates the image digest in all three overlays in one commit, and opens or
@@ -684,14 +689,15 @@ Phase 6 is complete only when all of the following are recorded:
 ### Implementation status
 
 Phase 6 is **in progress**. Work item 1 (automated in-cluster PolicyReport
-forwarding) is implemented: the pinned service image carries the cluster-mode
-forwarder, the overlays deploy the bounded CronJob, least-privilege RBAC,
-narrow NetworkPolicy, and tenant-scoped credential flow, and disposable-kind
-acceptance evidence is recorded in
-[`docs/phase6-acceptance.md`](docs/phase6-acceptance.md) with operating
-procedures in [`docs/phase6-operations.md`](docs/phase6-operations.md). Alert
-rules and delivery remain in work item 3, and production sync remains manual.
-Work items 2-5 (promotion/drift/rollback, observability/alert delivery,
+forwarding) and work item 2 (post-publication digest-bump PR workflow, live
+`PolicyReport` promotion gate `scripts/check_policy_reports.py`, production
+readiness preflight `scripts/check_production_readiness.py`, and reviewed
+digest rollback; Argo CD status alerts remain in work item 3) are implemented
+with disposable-`kind` acceptance evidence recorded in
+[`docs/phase6-acceptance.md`](docs/phase6-acceptance.md) and operating
+procedures in [`docs/phase6-operations.md`](docs/phase6-operations.md).
+Alert rules and delivery remain in work item 3, and production sync remains
+manual. Work items 3-5 (observability/alert delivery + Argo CD alerts,
 backup/DR/retention, and edge/scale) are still planned and have not been
 implemented or accepted.
 

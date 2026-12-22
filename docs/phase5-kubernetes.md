@@ -50,10 +50,14 @@ ghcr.io/jesser0103/ai-devsecops@sha256:cbc91551b9ebca7e28db48cf4553cc5e9625ecd3f
 That digest was published by the signed `main` workflow run
 [`50072956930`](https://github.com/jesser0103/AI-DevSecOps/actions/runs/50072956930)
 at commit `080f41c04ec7cc427665854e77aa5ed7818ef7f4` and verified with keyless
-Cosign for the main-branch identity. Do not replace
-it with a floating tag. After a new `main` image is published, update the
-`images[].digest` value in all three overlays in one pull request, then let
-Argo CD reconcile the change.
+Cosign for the main-branch identity. Do not replace it with a floating tag. After a new `main` image is published,
+the `promote-digest` workflow job (`scripts/promote_image_digest.py`) verifies
+its Cosign signature and attestations and opens/updates one digest-bump pull
+request updating `images[].digest` across all three overlays for human review;
+see [`phase6-operations.md`](phase6-operations.md) for the promotion PR workflow,
+live PolicyReport gate (`scripts/check_policy_reports.py`), production readiness
+preflight (`scripts/check_production_readiness.py`), and reviewed rollback
+procedure.
 
 The Kyverno image policy requires:
 

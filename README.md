@@ -195,7 +195,13 @@ before publishing a new signed image. See
 secrets, backups, PolicyReport forwarding, the audit-to-enforce acceptance
 flow, and promotion steps, and
 [`docs/phase5-acceptance.md`](docs/phase5-acceptance.md) for a recorded
-disposable-cluster acceptance run.
+disposable-cluster acceptance run. For Phase 6 Day-2 operations—including the
+scheduled in-cluster PolicyReport forwarder, post-publication digest-bump PR
+workflow (`scripts/promote_image_digest.py`), read-only live PolicyReport
+promotion gate (`scripts/check_policy_reports.py`), production readiness
+preflight (`scripts/check_production_readiness.py`), and reviewed digest
+rollback—see [`docs/phase6-operations.md`](docs/phase6-operations.md) and
+[`docs/phase6-acceptance.md`](docs/phase6-acceptance.md).
 
 ### Example Output
 
