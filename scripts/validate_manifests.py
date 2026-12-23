@@ -270,6 +270,87 @@ def validate_kubernetes(documents: list[Document], environment: str) -> None:
     )
 
 
+def validate_worker_metrics_privacy(documents: list[Document], environment: str) -> None:
+    policy = one_named(
+        documents,
+        "NetworkPolicy",
+        "aida-worker-ingress",
+        f"{environment}: NetworkPolicy aida-worker-ingress is required",
+    )
+    spec = policy.value.get("spec", {})
+    require(
+        spec.get("podSelector") == {"matchLabels": {"app.kubernetes.io/name": "aida-worker"}},
+        f"{environment}: aida-worker-ingress must select only aida-worker pods",
+    )
+    require(
+        spec.get("policyTypes") == ["Ingress"],
+        f"{environment}: aida-worker-ingress must be an ingress-only policy",
+    )
+    ingress = spec.get("ingress")
+    require(
+        isinstance(ingress, list) and len(ingress) == 1,
+        f"{environment}: aida-worker-ingress must have exactly one ingress rule",
+    )
+    rule = ingress[0]
+    require(
+        isinstance(rule, dict) and set(rule) == {"from", "ports"},
+        f"{environment}: aida-worker-ingress rule may contain only from and ports",
+    )
+    require(
+        rule.get("from")
+        == [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}}],
+        f"{environment}: worker metrics may be reached only from namespace monitoring",
+    )
+    require(
+        rule.get("ports") == [{"protocol": "TCP", "port": 9101}],
+        f"{environment}: worker metrics may be reached only on TCP 9101",
+    )
+    service = one_named(
+        documents,
+        "Service",
+        "aida-worker-metrics",
+        f"{environment}: Service aida-worker-metrics is required",
+    )
+    service_spec = service.value.get("spec", {})
+    require(
+        service_spec.get("type") == "ClusterIP"
+        and not service_spec.get("externalIPs")
+        and not service_spec.get("loadBalancerIP"),
+        f"{environment}: aida-worker-metrics must stay a ClusterIP Service",
+    )
+    ports = service_spec.get("ports")
+    require(
+        isinstance(ports, list)
+        and len(ports) == 1
+        and ports[0].get("name") == "metrics"
+        and ports[0].get("port") == 9101
+        and ports[0].get("targetPort") == "metrics"
+        and ports[0].get("protocol") == "TCP",
+        f"{environment}: aida-worker-metrics must expose only TCP 9101/metrics",
+    )
+    for document in documents:
+        if document.value.get("kind") == "Ingress":
+            spec_value = document.value.get("spec", {})
+            for ingress_rule in spec_value.get("rules", []) or []:
+                for path in (ingress_rule.get("http", {}) or {}).get("paths", []) or []:
+                    backend = (path.get("backend", {}) or {}).get("service", {}) or {}
+                    require(
+                        backend.get("name") != "aida-worker-metrics",
+                        f"{environment}: Ingress must not expose aida-worker-metrics",
+                    )
+                    require(
+                        (backend.get("port", {}) or {}).get("number") != 9101,
+                        f"{environment}: Ingress must not route to worker metrics port 9101",
+                    )
+        if document.value.get("kind") == "Service":
+            service_value = document.value.get("spec", {})
+            if service_value.get("type") in {"NodePort", "LoadBalancer", "ExternalName"}:
+                require(
+                    metadata(document).get("name") != "aida-worker-metrics",
+                    f"{environment}: aida-worker-metrics must not be externally exposed",
+                )
+
+
 def validate_app_image(documents: Iterable[Document], environment: str) -> None:
     found = False
     for name, image in all_container_images(documents):
@@ -1528,12 +1609,362 @@ def validate_argocd(documents: list[Document]) -> None:
         )
 
 
+OBSERVABILITY_ALERTS: dict[str, tuple[str, str, str]] = {
+    "AidaApiUnavailable": ("api", "critical", "api-unavailable"),
+    "AidaApiMetricsRefreshErrors": ("api", "warning", "api-metrics-refresh-errors"),
+    "AidaApiHigh5xxRatio": ("api", "critical", "api-high-5xx-ratio"),
+    "AidaApiHighLatency": ("api", "warning", "api-high-latency"),
+    "AidaWorkerUnavailable": ("worker", "critical", "worker-unavailable"),
+    "AidaScanQueueDepthHigh": ("worker", "warning", "scan-queue-depth-high"),
+    "AidaScanQueueGrowing": ("worker", "warning", "scan-queue-growing"),
+    "AidaScanQueueOldestJobHigh": ("worker", "warning", "scan-queue-oldest-job-high"),
+    "AidaStaleJobsRecovered": ("worker", "warning", "stale-jobs-recovered"),
+    "AidaRepeatedScanFailures": ("worker", "warning", "repeated-scan-failures"),
+    "AidaEvidenceVerificationFailures": ("evidence", "critical", "evidence-verification-failures"),
+    "AidaArtifactDigestMismatches": ("evidence", "critical", "artifact-digest-mismatches"),
+    "AidaKyvernoEnforcedPolicyFailure": (
+        "kyverno",
+        "critical",
+        "kyverno-enforced-policy-failure",
+    ),
+    "AidaKyvernoUnexpectedAdmissionDenial": (
+        "kyverno",
+        "warning",
+        "kyverno-unexpected-admission-denial",
+    ),
+    "AidaArgoAppOutOfSync": ("argocd", "warning", "argo-app-out-of-sync"),
+    "AidaArgoSyncFailed": ("argocd", "critical", "argo-sync-failed"),
+    "AidaArgoAppDegradedOrUnknown": ("argocd", "warning", "argo-app-degraded-or-unknown"),
+    "AidaArgoProductionAutoSyncUnexpected": (
+        "argocd",
+        "critical",
+        "argo-production-autosync-unexpected",
+    ),
+    "AidaPostgresBackupJobFailed": ("backups", "critical", "postgres-backup-job-failed"),
+    "AidaPostgresBackupStale": ("backups", "critical", "postgres-backup-stale"),
+    "AidaPostgresBackupPvcUsageHigh": ("backups", "warning", "postgres-backup-pvc-usage-high"),
+    "AidaPolicyReportForwarderJobFailed": (
+        "forwarder",
+        "warning",
+        "policy-report-forwarder-job-failed",
+    ),
+    "AidaPolicyReportForwarderStale": ("forwarder", "warning", "policy-report-forwarder-stale"),
+    "AidaIngressTlsCertificateExpiring": ("ingress", "warning", "ingress-tls-certificate-expiring"),
+}
+OBSERVABILITY_RUNBOOK_URL = (
+    "https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md"
+)
+OBSERVABILITY_RUNBOOK_LABELS = (
+    "**Symptom:**",
+    "**Query:**",
+    "**Likely causes:**",
+    "**Safe mitigation:**",
+    "**Rollback and escalation:**",
+    "**Recovery verification:**",
+)
+OBSERVABILITY_SCRAPE_JOBS = frozenset(
+    {
+        "security-api",
+        "security-worker",
+        "kube-state-metrics",
+        "kyverno",
+        "argocd-application-controller",
+        "ingress-nginx-controller",
+    }
+)
+PROMETHEUS_DURATION = re.compile(r"^(?:[0-9]+(?:ms|s|m|h|d|w|y))+$")
+SERVICE_DNS_TARGET = re.compile(
+    r"^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.svc\.cluster\.local(?::[0-9]{1,5})?$"
+)
+API_METRICS_TARGET = re.compile(
+    r"^aida-api\.ai-devsecops-(?:dev|staging|prod)\.svc\.cluster\.local:80$"
+)
+WORKER_METRICS_TARGET = re.compile(
+    r"^aida-worker-metrics\.ai-devsecops-(?:dev|staging|prod)\.svc\.cluster\.local:9101$"
+)
+OBSERVABILITY_SECRET_MARKERS = (
+    "{{",
+    "}}",
+    "${{",
+    "BEGIN PRIVATE KEY",
+    "Authorization:",
+    "Bearer ",
+    "AIDA_API_TOKEN",
+    "AIDA_API_URL",
+    "SECURITY_SERVICE_JWT_SECRET",
+    "SECURITY_SERVICE_DATABASE_URL",
+)
+INLINE_SCRAPE_SECRET_KEYS = frozenset(
+    {
+        "credentials",
+        "bearer_token",
+        "bearer_token_file",
+        "password",
+        "password_file",
+        "basic_auth",
+        "client_secret",
+        "secret",
+        "token",
+    }
+)
+
+
+def _observability_text_is_safe(value: Any) -> bool:
+    if isinstance(value, str):
+        return not any(marker in value for marker in OBSERVABILITY_SECRET_MARKERS)
+    return True
+
+
+def _walk_scrape(value: Any, trail: str = "") -> Iterator[tuple[str, Any]]:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key_text = str(key)
+            yield f"{trail}.{key_text}" if trail else key_text, item
+            yield from _walk_scrape(item, f"{trail}.{key_text}" if trail else key_text)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _walk_scrape(item, f"{trail}[{index}]")
+
+
+def _runbook_section(operations_text: str, slug: str) -> str:
+    anchor = f'<a id="runbook-{slug}"></a>'
+    require(
+        operations_text.count(anchor) == 1, f"observability: expected one runbook anchor {anchor}"
+    )
+    start = operations_text.index(anchor)
+    match = re.search(r'<a id="runbook-[a-z0-9-]+"></a>', operations_text[start + len(anchor) :])
+    end = start + len(anchor) + match.start() if match else len(operations_text)
+    return operations_text[start:end]
+
+
+def validate_observability(
+    rules_documents: list[Document],
+    scrape_documents: list[Document],
+    operations_text: str,
+) -> None:
+    require(len(rules_documents) == 1, "observability: expected one alert rule document")
+    rules_document = rules_documents[0]
+    require(
+        metadata(rules_document).get("name") is None,
+        "observability: alert rules must stay a plain Prometheus rule file, not a CRD",
+    )
+    groups = rules_document.value.get("groups")
+    require(isinstance(groups, list) and bool(groups), "observability: rules need groups")
+    seen_alerts: dict[str, Document] = {}
+    for group_index, group in enumerate(groups):
+        require(isinstance(group, dict), f"observability: group {group_index} must be a mapping")
+        require(
+            set(group) <= {"name", "interval", "rules"},
+            f"observability: group {group_index} has unexpected keys",
+        )
+        require(
+            isinstance(group.get("name"), str) and bool(group["name"].strip()),
+            f"observability: group {group_index} needs a name",
+        )
+        if "interval" in group:
+            require(
+                isinstance(group["interval"], str)
+                and PROMETHEUS_DURATION.fullmatch(group["interval"]) is not None,
+                f"observability: group {group['name']} interval is invalid",
+            )
+        rules = group.get("rules")
+        require(
+            isinstance(rules, list) and bool(rules),
+            f"observability: group {group['name']} needs rules",
+        )
+        for rule in rules:
+            require(isinstance(rule, dict), "observability: alert rule must be a mapping")
+            alert_name = rule.get("alert")
+            require(
+                isinstance(alert_name, str) and alert_name in OBSERVABILITY_ALERTS,
+                f"observability: unexpected alert {alert_name!r}",
+            )
+            require(alert_name not in seen_alerts, f"observability: duplicate alert {alert_name}")
+            seen_alerts[alert_name] = Document(rules_document.path, rule)
+            require(
+                set(rule) <= {"alert", "expr", "for", "labels", "annotations"},
+                f"observability: {alert_name} has unexpected rule fields",
+            )
+            expr = rule.get("expr")
+            require(
+                isinstance(expr, str) and bool(expr.strip()),
+                f"observability: {alert_name} needs an expression",
+            )
+            require(
+                _observability_text_is_safe(expr),
+                f"observability: {alert_name} expression contains templating or secret markers",
+            )
+            for marker in ("policyreport", "rawpolicyreport", "authorization", "credential"):
+                require(
+                    marker not in expr.lower(),
+                    f"observability: {alert_name} expression references sensitive or raw-report data",
+                )
+            for_job = rule.get("for")
+            require(
+                isinstance(for_job, str) and PROMETHEUS_DURATION.fullmatch(for_job) is not None,
+                f"observability: {alert_name} for duration is invalid",
+            )
+            labels = rule.get("labels")
+            expected_component, expected_severity, expected_runbook = OBSERVABILITY_ALERTS[
+                alert_name
+            ]
+            require(
+                isinstance(labels, dict)
+                and set(labels) == {"severity", "component", "runbook"}
+                and labels.get("severity") == expected_severity
+                and labels.get("component") == expected_component
+                and labels.get("runbook") == expected_runbook,
+                f"observability: {alert_name} labels do not match the alert catalogue",
+            )
+            rule_annotations = rule.get("annotations")
+            require(
+                isinstance(rule_annotations, dict)
+                and set(rule_annotations) == {"summary", "description", "runbook_url"},
+                f"observability: {alert_name} needs only summary, description, and runbook_url annotations",
+            )
+            for annotation_key, annotation_value in rule_annotations.items():
+                require(
+                    isinstance(annotation_value, str) and bool(annotation_value.strip()),
+                    f"observability: {alert_name} annotation {annotation_key} must be text",
+                )
+                require(
+                    _observability_text_is_safe(annotation_value),
+                    f"observability: {alert_name} annotation {annotation_key} contains templating or secret markers",
+                )
+                require(
+                    "{{" not in annotation_value and "$" not in annotation_value,
+                    f"observability: {alert_name} annotation {annotation_key} must be static",
+                )
+            expected_url = f"{OBSERVABILITY_RUNBOOK_URL}#runbook-{expected_runbook}"
+            require(
+                rule_annotations["runbook_url"] == expected_url,
+                f"observability: {alert_name} runbook_url must be {expected_url}",
+            )
+            section = _runbook_section(operations_text, expected_runbook)
+            for runbook_label in OBSERVABILITY_RUNBOOK_LABELS:
+                require(
+                    runbook_label in section,
+                    f"observability: runbook {expected_runbook} is missing {runbook_label}",
+                )
+    require(
+        set(seen_alerts) == set(OBSERVABILITY_ALERTS),
+        "observability: alert catalogue is incomplete: "
+        + ", ".join(sorted(set(OBSERVABILITY_ALERTS) - set(seen_alerts))),
+    )
+
+    require(len(scrape_documents) == 1, "observability: expected one scrape example document")
+    scrape_document = scrape_documents[0]
+    scrape_configs = scrape_document.value.get("scrape_configs")
+    require(
+        isinstance(scrape_configs, list) and bool(scrape_configs),
+        "observability: scrape example needs scrape_configs",
+    )
+    jobs: dict[str, dict[str, Any]] = {}
+    for job in scrape_configs:
+        require(isinstance(job, dict), "observability: scrape job must be a mapping")
+        job_name = job.get("job_name")
+        require(
+            isinstance(job_name, str) and job_name in OBSERVABILITY_SCRAPE_JOBS,
+            f"observability: unexpected scrape job {job_name!r}",
+        )
+        require(job_name not in jobs, f"observability: duplicate scrape job {job_name}")
+        jobs[job_name] = job
+        require(
+            job.get("metrics_path") == "/metrics" and job.get("scheme") == "http",
+            f"observability: scrape job {job_name} must use /metrics over cluster-internal HTTP",
+        )
+        static_configs = job.get("static_configs")
+        require(
+            isinstance(static_configs, list) and bool(static_configs),
+            f"observability: scrape job {job_name} needs static_configs",
+        )
+        targets: list[str] = []
+        for static in static_configs:
+            require(
+                isinstance(static, dict) and isinstance(static.get("targets"), list),
+                f"observability: scrape job {job_name} needs target lists",
+            )
+            targets.extend(str(target) for target in static["targets"])
+        require(bool(targets), f"observability: scrape job {job_name} needs targets")
+        for target in targets:
+            require(
+                SERVICE_DNS_TARGET.fullmatch(target) is not None,
+                f"observability: scrape job {job_name} target {target!r} must be cluster-internal Service DNS",
+            )
+    require(
+        set(jobs) == OBSERVABILITY_SCRAPE_JOBS,
+        "observability: scrape examples must cover API, worker, and prerequisite controllers",
+    )
+    api_job = jobs["security-api"]
+    authorization = api_job.get("authorization")
+    require(
+        isinstance(authorization, dict)
+        and authorization.get("type") == "Bearer"
+        and authorization.get("credentials_file")
+        == "/etc/prometheus/secrets/security-service-metrics-token"
+        and "credentials" not in authorization,
+        "observability: security-api must use mounted credentials_file bearer auth without inline credentials",
+    )
+    api_targets = [
+        str(target) for static in api_job["static_configs"] for target in static["targets"]
+    ]
+    require(
+        all(API_METRICS_TARGET.fullmatch(target) for target in api_targets),
+        "observability: security-api target must be the in-cluster API Service on port 80",
+    )
+    worker_job = jobs["security-worker"]
+    for forbidden in ("authorization", "basic_auth", "tls_config"):
+        require(
+            forbidden not in worker_job,
+            f"observability: security-worker endpoint has no {forbidden}; keep privacy in the NetworkPolicy",
+        )
+    worker_targets = [
+        str(target) for static in worker_job["static_configs"] for target in static["targets"]
+    ]
+    require(
+        all(WORKER_METRICS_TARGET.fullmatch(target) for target in worker_targets),
+        "observability: security-worker target must be the private worker metrics Service on port 9101",
+    )
+    for trail, item in _walk_scrape(scrape_document.value):
+        key = trail.rsplit(".", 1)[-1]
+        require(
+            key not in INLINE_SCRAPE_SECRET_KEYS,
+            f"observability: scrape example contains inline secret field {trail}",
+        )
+        if isinstance(item, str):
+            lowered = item.lower()
+            require(
+                "bearer " not in lowered and "token=" not in lowered and "password=" not in lowered,
+                f"observability: scrape example contains a literal credential at {trail}",
+            )
+
+
+def validate_observability_paths(observability_root: Path, operations_doc: Path) -> None:
+    rules_path = observability_root / "rules" / "aida-alerts.yaml"
+    scrape_path = observability_root / "scrape" / "prometheus.yml"
+    for path in (rules_path, scrape_path, operations_doc):
+        require(path.is_file(), f"observability: missing {path}")
+    rules_documents = load_documents(rules_path.read_text(encoding="utf-8"), str(rules_path))
+    scrape_documents = load_documents(scrape_path.read_text(encoding="utf-8"), str(scrape_path))
+    validate_observability(
+        rules_documents,
+        scrape_documents,
+        operations_doc.read_text(encoding="utf-8"),
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kustomize", default="kustomize")
     parser.add_argument("--kubernetes-root", type=Path, default=Path("deploy/kubernetes"))
     parser.add_argument("--kyverno-root", type=Path, default=Path("deploy/kyverno"))
     parser.add_argument("--argocd-root", type=Path, default=Path("deploy/argocd"))
+    parser.add_argument("--observability-root", type=Path, default=Path("deploy/observability"))
+    parser.add_argument(
+        "--operations-doc",
+        type=Path,
+        default=Path("docs/phase6-operations.md"),
+    )
     args = parser.parse_args()
 
     try:
@@ -1541,6 +1972,7 @@ def main() -> int:
             overlay = args.kubernetes_root / "overlays" / environment
             documents = load_documents(run_kustomize(args.kustomize, overlay), str(overlay))
             validate_kubernetes(documents, environment)
+            validate_worker_metrics_privacy(documents, environment)
             validate_app_image(documents, environment)
             validate_policy_report_forwarder(documents, environment)
             validate_storage(documents, environment)
@@ -1562,6 +1994,9 @@ def main() -> int:
         )
         validate_argocd(documents)
         print("argocd: ok")
+
+        validate_observability_paths(args.observability_root, args.operations_doc)
+        print("observability: ok")
     except (ManifestError, yaml.YAMLError) as exc:
         print(f"manifest validation failed: {exc}", file=sys.stderr)
         return 1

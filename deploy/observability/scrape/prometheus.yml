@@ -1,0 +1,91 @@
+# Minimal Prometheus scrape examples for the Phase 6 alert rules in
+# ../rules/aida-alerts.yaml.
+#
+# These are examples, not a second monitoring stack. Merge the scrape jobs into
+# the cluster's existing plain Prometheus configuration, or translate them into
+# ServiceMonitor/PodMonitor resources when Prometheus Operator is used. Keep
+# the job names (security-api, security-worker) because the alert rules select
+# on them.
+#
+# The examples use the ai-devsecops-staging namespace. Replace the namespace in
+# the service DNS names (and the namespace label) with the single environment
+# this Prometheus scrapes; per-cluster Prometheus reads that environment's
+# mounted metrics token.
+#
+# API token flow: SECURITY_SERVICE_METRICS_TOKEN is provisioned by the
+# environment's secret path (External Secrets in production, bootstrap secret
+# in dev/staging). Mount the secret key as a read-only file into Prometheus at
+# /etc/prometheus/secrets/security-service-metrics-token. Never put the token
+# in this file, a scrape label, a rule, or logs.
+#
+# Worker privacy: the worker metrics endpoint has no built-in authentication
+# or TLS. It is reachable only from the monitoring namespace on TCP 9101 by
+# the aida-worker-ingress NetworkPolicy. Keep this scrape inside that path;
+# never add an Ingress, NodePort, LoadBalancer, or broader NetworkPolicy for
+# the worker metrics endpoint.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: security-api
+    metrics_path: /metrics
+    scheme: http
+    scrape_timeout: 10s
+    # Mounted from the environment's metrics-token secret file (key
+    # SECURITY_SERVICE_METRICS_TOKEN). Prometheus reads credentials_file from
+    # disk instead of embedding the bearer token in Git or logs.
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/security-service-metrics-token
+    static_configs:
+      - targets:
+          - aida-api.ai-devsecops-staging.svc.cluster.local:80
+        labels:
+          namespace: ai-devsecops-staging
+          component: api
+
+  - job_name: security-worker
+    metrics_path: /metrics
+    scheme: http
+    scrape_timeout: 10s
+    # Intentionally no authorization or TLS configuration: the worker endpoint
+    # supports neither. NetworkPolicy, not the endpoint, enforces privacy.
+    static_configs:
+      - targets:
+          - aida-worker-metrics.ai-devsecops-staging.svc.cluster.local:9101
+        labels:
+          namespace: ai-devsecops-staging
+          component: worker
+
+  # The remaining jobs assume the prerequisite controllers are already
+  # installed and expose metrics. Adjust service names/ports to match the
+  # installation; do not deploy a duplicate stack for them from this repository.
+  - job_name: kube-state-metrics
+    metrics_path: /metrics
+    scheme: http
+    static_configs:
+      - targets:
+          - kube-state-metrics.kube-system.svc.cluster.local:8080
+
+  - job_name: kyverno
+    metrics_path: /metrics
+    scheme: http
+    static_configs:
+      - targets:
+          - kyverno-svc-metrics.kyverno.svc.cluster.local:8000
+
+  - job_name: argocd-application-controller
+    metrics_path: /metrics
+    scheme: http
+    static_configs:
+      - targets:
+          - argocd-metrics.argocd.svc.cluster.local:8082
+
+  - job_name: ingress-nginx-controller
+    metrics_path: /metrics
+    scheme: http
+    static_configs:
+      - targets:
+          - ingress-nginx-controller-metrics.ingress-nginx.svc.cluster.local:10254
