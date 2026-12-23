@@ -1,0 +1,789 @@
+# Generated/checked-in promtool rule tests for ../rules/aida-alerts.yaml.
+# Every alert has a healthy-baseline quiet assertion and a synthetic firing case.
+rule_files:
+- ../rules/aida-alerts.yaml
+evaluation_interval: 1m
+tests:
+- name: healthy baseline stays quiet for every alert
+  interval: 1m
+  input_series:
+  - series: up{job="security-api"}
+    values: 1x15
+  - series: up{job="security-worker"}
+    values: 1x15
+  - series: security_metrics_scrape_errors_total{job="security-api"}
+    values: '0x15'
+  - series: security_http_requests_total{job="security-api",method="GET",route="/healthz",status="200"}
+    values: 0+60x14
+  - series: security_http_request_duration_seconds_bucket{job="security-api",method="GET",route="/api/v1/scans",le="0.25"}
+    values: 0+100x14
+  - series: security_http_request_duration_seconds_bucket{job="security-api",method="GET",route="/api/v1/scans",le="0.5"}
+    values: 0+300x14
+  - series: security_http_request_duration_seconds_bucket{job="security-api",method="GET",route="/api/v1/scans",le="1.0"}
+    values: 0+300x14
+  - series: security_http_request_duration_seconds_bucket{job="security-api",method="GET",route="/api/v1/scans",le="+Inf"}
+    values: 0+300x14
+  - series: security_scan_queue_jobs{job="security-api",status="queued"}
+    values: 5x15
+  - series: security_scan_queue_jobs{job="security-api",status="running"}
+    values: 1x15
+  - series: security_scan_queue_oldest_seconds{job="security-api"}
+    values: 30x15
+  - series: security_stale_jobs_recovered_total{job="security-worker"}
+    values: '0x15'
+  - series: security_scan_attempts_total{job="security-worker",outcome="failed"}
+    values: '0x15'
+  - series: security_evidence_verifications_total{source="artifact",valid="true"}
+    values: 0+1x14
+  - series: security_artifact_digest_mismatches_total
+    values: '0x15'
+  - series: kyverno_validating_policy_results_total{policy_name="aida-pod-security-audit-enforce",policy_validation_mode="Deny",result="pass",resource_namespace="ai-devsecops-prod"}
+    values: 0+1x14
+  - series: kyverno_validating_policy_results_total{policy_name="aida-pod-security-audit",policy_validation_mode="Audit",result="fail",resource_namespace="ai-devsecops-dev"}
+    values: 0+1x14
+  - series: kyverno_image_validating_policy_results_total{policy_name="aida-image-provenance-enforce",policy_validation_mode="Deny",result="pass",resource_namespace="ai-devsecops-prod"}
+    values: 0+1x14
+  - series: kyverno_admission_requests_total{request_allowed="true",resource_namespace="ai-devsecops-prod",resource_kind="Pod"}
+    values: 0+1x14
+  - series: kyverno_admission_requests_total{request_allowed="false",resource_namespace="other-system",resource_kind="Pod"}
+    values: 0+1x14
+  - series: argocd_app_info{name="aida-dev",namespace="argocd",project="ai-devsecops",sync_status="Synced",health_status="Healthy",autosync_enabled="true"}
+    values: 1x15
+  - series: argocd_app_info{name="aida-production",namespace="argocd",project="ai-devsecops",sync_status="Synced",health_status="Healthy",autosync_enabled="false"}
+    values: 1x15
+  - series: argocd_app_info{name="aida-policies-enforce",namespace="argocd",project="ai-devsecops",sync_status="Synced",health_status="Healthy",autosync_enabled="false"}
+    values: 1x15
+  - series: argocd_app_sync_total{name="aida-production",namespace="argocd",project="ai-devsecops",phase="Succeeded",dry_run="false"}
+    values: 1x15
+  - series: argocd_app_sync_total{name="aida-staging",namespace="argocd",project="ai-devsecops",phase="Failed",dry_run="true"}
+    values: 0+1x14
+  - series: kube_cronjob_created{namespace="ai-devsecops-dev",cronjob="aida-postgres-backup"}
+    values: 100x15
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-dev",cronjob="aida-postgres-backup"}
+    values: 550x15
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-policy-report-forwarder"}
+    values: 100x15
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-staging",cronjob="aida-policy-report-forwarder"}
+    values: 550x15
+  - series: kube_job_status_start_time{namespace="ai-devsecops-dev",job_name="aida-postgres-backup-28900000"}
+    values: 500x15
+  - series: kube_job_failed{namespace="ai-devsecops-dev",job_name="aida-postgres-backup-28900000",condition="false"}
+    values: '0x15'
+  - series: kube_job_status_failed{namespace="ai-devsecops-dev",job_name="aida-postgres-backup-28900000",reason="Error"}
+    values: 2x15
+  - series: kubelet_volume_stats_used_bytes{namespace="ai-devsecops-dev",persistentvolumeclaim="aida-postgres-backups"}
+    values: 1000000000x15
+  - series: kubelet_volume_stats_capacity_bytes{namespace="ai-devsecops-dev",persistentvolumeclaim="aida-postgres-backups"}
+    values: 5000000000x15
+  - series: nginx_ingress_controller_ssl_expire_time_seconds{namespace="ai-devsecops-staging",class="nginx",host="aida-staging.example.com",secret_name="aida-staging-tls"}
+    values: 1000000000x15
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaApiUnavailable
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaApiMetricsRefreshErrors
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaApiHigh5xxRatio
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaApiHighLatency
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaWorkerUnavailable
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaScanQueueDepthHigh
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaScanQueueGrowing
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaScanQueueOldestJobHigh
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaStaleJobsRecovered
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaRepeatedScanFailures
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaEvidenceVerificationFailures
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaArtifactDigestMismatches
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaKyvernoEnforcedPolicyFailure
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaKyvernoUnexpectedAdmissionDenial
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaArgoAppOutOfSync
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaArgoSyncFailed
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaArgoAppDegradedOrUnknown
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaArgoProductionAutoSyncUnexpected
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaPostgresBackupJobFailed
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaPostgresBackupStale
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaPostgresBackupPvcUsageHigh
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaPolicyReportForwarderJobFailed
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaPolicyReportForwarderStale
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaIngressTlsCertificateExpiring
+    exp_alerts: []
+- name: API scrape unavailable fires
+  interval: 1m
+  input_series:
+  - series: up{job="security-api"}
+    values: '0x10'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaApiUnavailable
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: api
+        runbook: api-unavailable
+        job: security-api
+      exp_annotations:
+        summary: AI-DevSecOps API metrics target is unavailable.
+        description: Prometheus cannot scrape the API /metrics target (up == 0) for 2 minutes. This usually means the API
+          pods are down, unready, unreachable from monitoring, or rejecting scrapes.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-api-unavailable
+- name: API scrape unavailable clears after recovery
+  interval: 1m
+  input_series:
+  - series: up{job="security-api"}
+    values: 0x5 1x15
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: AidaApiUnavailable
+    exp_alerts: []
+- name: API metrics refresh errors fire
+  interval: 1m
+  input_series:
+  - series: security_metrics_scrape_errors_total{job="security-api"}
+    values: 0+1x20
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaApiMetricsRefreshErrors
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: api
+        runbook: api-metrics-refresh-errors
+        job: security-api
+      exp_annotations:
+        summary: AI-DevSecOps API metrics scrapes could not refresh database gauges.
+        description: The API /metrics endpoint returned process metrics but failed to refresh database-backed gauges within
+          the last 10 minutes. Queue metrics are stale; inspect API database connectivity and logs.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-api-metrics-refresh-errors
+- name: API 5xx ratio fires
+  interval: 1m
+  input_series:
+  - series: security_http_requests_total{job="security-api",method="GET",route="/api/v1/scans",status="500"}
+    values: 0+30x20
+  - series: security_http_requests_total{job="security-api",method="GET",route="/api/v1/scans",status="200"}
+    values: 0+70x20
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: AidaApiHigh5xxRatio
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: api
+        runbook: api-high-5xx-ratio
+      exp_annotations:
+        summary: AI-DevSecOps API 5xx ratio is above the starting threshold.
+        description: More than 5% of API requests returned 5xx responses over the last 5 minutes for 5 minutes. Inspect API
+          availability, dependency health, and bounded error responses; do not log request credentials or bodies.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-api-high-5xx-ratio
+- name: API p95 latency fires
+  interval: 1m
+  input_series:
+  - series: security_http_request_duration_seconds_bucket{job="security-api",method="GET",route="/api/v1/scans",le="0.25"}
+    values: 0+10x20
+  - series: security_http_request_duration_seconds_bucket{job="security-api",method="GET",route="/api/v1/scans",le="0.5"}
+    values: 0+20x20
+  - series: security_http_request_duration_seconds_bucket{job="security-api",method="GET",route="/api/v1/scans",le="1.0"}
+    values: 0+300x20
+  - series: security_http_request_duration_seconds_bucket{job="security-api",method="GET",route="/api/v1/scans",le="+Inf"}
+    values: 0+300x20
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: AidaApiHighLatency
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: api
+        runbook: api-high-latency
+      exp_annotations:
+        summary: AI-DevSecOps API p95 latency is above the starting threshold.
+        description: The API p95 request latency exceeded 0.5 seconds over 5 minutes for 10 minutes. Check database latency,
+          worker load, rate limiting, and API resource saturation.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-api-high-latency
+- name: worker scrape unavailable fires
+  interval: 1m
+  input_series:
+  - series: up{job="security-worker"}
+    values: '0x10'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaWorkerUnavailable
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: worker
+        runbook: worker-unavailable
+        job: security-worker
+      exp_annotations:
+        summary: AI-DevSecOps worker metrics target is unavailable.
+        description: Prometheus cannot scrape the worker metrics endpoint (up == 0) for 2 minutes. The worker may be down,
+          unready, or unreachable from the monitoring namespace; the worker endpoint is private and has no authentication
+          or TLS.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-worker-unavailable
+- name: queue depth fires
+  interval: 1m
+  input_series:
+  - series: security_scan_queue_jobs{job="security-api",status="queued"}
+    values: 0+15x25
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AidaScanQueueDepthHigh
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: worker
+        runbook: scan-queue-depth-high
+      exp_annotations:
+        summary: AI-DevSecOps scan queue depth is above the starting threshold.
+        description: More than 100 scan jobs have remained queued for 10 minutes. Check worker availability, scan durations,
+          database health, and submission burst.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-scan-queue-depth-high
+- name: queue growth fires
+  interval: 1m
+  input_series:
+  - series: security_scan_queue_jobs{job="security-api",status="queued"}
+    values: 0+12x35
+  alert_rule_test:
+  - eval_time: 28m
+    alertname: AidaScanQueueGrowing
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: worker
+        runbook: scan-queue-growing
+      exp_annotations:
+        summary: AI-DevSecOps scan queue is growing faster than the starting threshold.
+        description: The queued scan gauge grew by more than 0.1 jobs per second over 15 minutes for 10 minutes. Incoming
+          work is outpacing worker throughput.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-scan-queue-growing
+- name: queue oldest job age fires
+  interval: 1m
+  input_series:
+  - series: security_scan_queue_oldest_seconds{job="security-api"}
+    values: 0+120x29
+  alert_rule_test:
+  - eval_time: 25m
+    alertname: AidaScanQueueOldestJobHigh
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: worker
+        runbook: scan-queue-oldest-job-high
+      exp_annotations:
+        summary: The oldest queued scan job is older than the starting threshold.
+        description: The oldest queued scan job has waited more than 30 minutes for 5 minutes. Check worker availability,
+          stuck or long-running scans, and queue starvation.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-scan-queue-oldest-job-high
+- name: stale lock recovery fires
+  interval: 1m
+  input_series:
+  - series: security_stale_jobs_recovered_total{job="security-worker"}
+    values: 0+1x15
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaStaleJobsRecovered
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: worker
+        runbook: stale-jobs-recovered
+      exp_annotations:
+        summary: AI-DevSecOps workers recovered stale scan jobs.
+        description: At least one expired worker lock was requeued or failed in the last 15 minutes. A worker may have crashed,
+          stalled, lost database connectivity, or exceeded the lock timeout.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-stale-jobs-recovered
+- name: repeated terminal scan failures fire
+  interval: 1m
+  input_series:
+  - series: security_scan_attempts_total{job="security-worker",outcome="failed"}
+    values: 0+1x35
+  alert_rule_test:
+  - eval_time: 30m
+    alertname: AidaRepeatedScanFailures
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: worker
+        runbook: repeated-scan-failures
+      exp_annotations:
+        summary: AI-DevSecOps workers recorded repeated terminal scan failures.
+        description: More than two terminal failed scan attempts were recorded in the last 30 minutes. Inspect bounded worker
+          error metrics and logs for a common failure mode; never dump repository contents or credentials.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-repeated-scan-failures
+- name: evidence verification failure fires
+  interval: 1m
+  input_series:
+  - series: security_evidence_verifications_total{source="artifact",valid="false"}
+    values: 0+1x15
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaEvidenceVerificationFailures
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: evidence
+        runbook: evidence-verification-failures
+      exp_annotations:
+        summary: AI-DevSecOps evidence verification failed.
+        description: At least one evidence signature or receipt verification reported valid=false in the last 15 minutes.
+          Treat records as untrusted until the signing and verification path is investigated.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-evidence-verification-failures
+- name: artifact digest mismatch fires
+  interval: 1m
+  input_series:
+  - series: security_artifact_digest_mismatches_total
+    values: 0+1x15
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaArtifactDigestMismatches
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: evidence
+        runbook: artifact-digest-mismatches
+      exp_annotations:
+        summary: AI-DevSecOps artifact download failed digest verification.
+        description: At least one stored SARIF/SBOM artifact download did not match its recorded digest in the last 15 minutes.
+          Stop trusting or distributing the affected artifact and verify object-store integrity.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-artifact-digest-mismatches
+- name: enforced validating policy fail fires
+  interval: 1m
+  input_series:
+  - series: kyverno_validating_policy_results_total{policy_name="aida-pod-security-audit-enforce",policy_validation_mode="Deny",result="fail",resource_namespace="ai-devsecops-prod"}
+    values: 0+1x15
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaKyvernoEnforcedPolicyFailure
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: kyverno
+        runbook: kyverno-enforced-policy-failure
+      exp_annotations: &id001
+        summary: A Kyverno enforced policy produced fail or error results.
+        description: An enforced (Deny-mode) ValidatingPolicy or ImageValidatingPolicy result failed or errored in the last
+          15 minutes. Confirm the policy and admission controller are healthy before admitting or promoting workloads.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-kyverno-enforced-policy-failure
+- name: enforced image validating policy error fires
+  interval: 1m
+  input_series:
+  - series: kyverno_image_validating_policy_results_total{policy_name="aida-image-reference-enforce",policy_validation_mode="Deny",result="error",resource_namespace="ai-devsecops-prod"}
+    values: 0+1x15
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaKyvernoEnforcedPolicyFailure
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: kyverno
+        runbook: kyverno-enforced-policy-failure
+      exp_annotations: *id001
+- name: unexpected admission denial fires
+  interval: 1m
+  input_series:
+  - series: kyverno_admission_requests_total{request_allowed="false",resource_namespace="ai-devsecops-prod",resource_kind="Pod"}
+    values: 0+1x15
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaKyvernoUnexpectedAdmissionDenial
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: kyverno
+        runbook: kyverno-unexpected-admission-denial
+      exp_annotations:
+        summary: Kyverno denied an admission request for an AI-DevSecOps namespace.
+        description: At least one admission request for an ai-devsecops-* namespace was denied in the last 15 minutes. Determine
+          whether a workload is violating enforced policy or an operational change was attempted unexpectedly.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-kyverno-unexpected-admission-denial
+- name: Argo CD OutOfSync fires after duration
+  interval: 1m
+  input_series:
+  - series: argocd_app_info{name="aida-staging",namespace="argocd",project="ai-devsecops",sync_status="OutOfSync",health_status="Healthy",autosync_enabled="true"}
+    values: 1x25
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AidaArgoAppOutOfSync
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: argocd
+        runbook: argo-app-out-of-sync
+        name: aida-staging
+        namespace: argocd
+        project: ai-devsecops
+      exp_annotations:
+        summary: An Argo CD Application is OutOfSync.
+        description: An Argo CD Application has reported OutOfSync for 15 minutes. Review the diff and promotion evidence
+          before syncing, especially for aida-production or aida-policies-enforce, which remain manual.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-argo-app-out-of-sync
+- name: Argo CD failed sync fires
+  interval: 1m
+  input_series:
+  - series: argocd_app_sync_total{name="aida-production",namespace="argocd",project="ai-devsecops",phase="Failed",dry_run="false"}
+    values: 0+1x15
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaArgoSyncFailed
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: argocd
+        runbook: argo-sync-failed
+        name: aida-production
+        namespace: argocd
+        project: ai-devsecops
+      exp_annotations:
+        summary: An Argo CD Application sync failed or errored.
+        description: At least one non-dry-run Argo CD sync finished in Failed or Error phase in the last 15 minutes. Inspect
+          the sync operation and cluster events; do not enable production auto-sync as a workaround.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-argo-sync-failed
+- name: Argo CD degraded and unknown health fire
+  interval: 1m
+  input_series:
+  - series: argocd_app_info{name="aida-production",namespace="argocd",project="ai-devsecops",sync_status="Synced",health_status="Degraded",autosync_enabled="false"}
+    values: 1x20
+  - series: argocd_app_info{name="aida-staging",namespace="argocd",project="ai-devsecops",sync_status="Synced",health_status="Unknown",autosync_enabled="true"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: AidaArgoAppDegradedOrUnknown
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: argocd
+        runbook: argo-app-degraded-or-unknown
+        name: aida-production
+        namespace: argocd
+        project: ai-devsecops
+      exp_annotations: &id002
+        summary: An Argo CD Application is Degraded or Unknown.
+        description: An Argo CD Application has reported Degraded or Unknown health for 10 minutes. Check workload readiness,
+          resource events, and recent rollouts.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-argo-app-degraded-or-unknown
+    - exp_labels:
+        severity: warning
+        component: argocd
+        runbook: argo-app-degraded-or-unknown
+        name: aida-staging
+        namespace: argocd
+        project: ai-devsecops
+      exp_annotations: *id002
+- name: production and enforcement autosync fire immediately
+  interval: 1m
+  input_series:
+  - series: argocd_app_info{name="aida-production",namespace="argocd",project="ai-devsecops",sync_status="Synced",health_status="Healthy",autosync_enabled="true"}
+    values: 1x10
+  - series: argocd_app_info{name="aida-policies-enforce",namespace="argocd",project="ai-devsecops",sync_status="Synced",health_status="Healthy",autosync_enabled="true"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaArgoProductionAutoSyncUnexpected
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: argocd
+        runbook: argo-production-autosync-unexpected
+        name: aida-policies-enforce
+        namespace: argocd
+        project: ai-devsecops
+      exp_annotations: &id003
+        summary: Production or enforcement Argo CD Application has auto-sync enabled.
+        description: aida-production and aida-policies-enforce must remain manually synced. Auto-sync is unexpectedly enabled;
+          remove automated sync from the Application and review who changed it.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-argo-production-autosync-unexpected
+    - exp_labels:
+        severity: critical
+        component: argocd
+        runbook: argo-production-autosync-unexpected
+        name: aida-production
+        namespace: argocd
+        project: ai-devsecops
+      exp_annotations: *id003
+- name: failed PostgreSQL backup Job fires
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-dev",cronjob="aida-postgres-backup"}
+    values: 100x20
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-dev",cronjob="aida-postgres-backup"}
+    values: 1000x20
+  - series: kube_job_status_start_time{namespace="ai-devsecops-dev",job_name="aida-postgres-backup-28900000"}
+    values: 2000x20
+  - series: kube_job_failed{namespace="ai-devsecops-dev",job_name="aida-postgres-backup-28900000",condition="true"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaPostgresBackupJobFailed
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: backups
+        runbook: postgres-backup-job-failed
+        namespace: ai-devsecops-dev
+        job_name: aida-postgres-backup-28900000
+      exp_annotations: &id004
+        summary: An AI-DevSecOps PostgreSQL backup Job failed.
+        description: The aida-postgres-backup CronJob has a failed Job that started after its last successful backup. Inspect
+          Job conditions and bounded logs, verify the PVC and PostgreSQL, then rerun a reviewed backup.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-postgres-backup-job-failed
+- name: failed PostgreSQL backup Job fires when never successful
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-postgres-backup"}
+    values: 100x20
+  - series: kube_job_status_start_time{namespace="ai-devsecops-staging",job_name="aida-postgres-backup-28900001"}
+    values: 200x20
+  - series: kube_job_failed{namespace="ai-devsecops-staging",job_name="aida-postgres-backup-28900001",condition="true"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaPostgresBackupJobFailed
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: backups
+        runbook: postgres-backup-job-failed
+        namespace: ai-devsecops-staging
+        job_name: aida-postgres-backup-28900001
+      exp_annotations: *id004
+- name: failed PostgreSQL backup alert clears after a later success
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-dev",cronjob="aida-postgres-backup"}
+    values: 100x20
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-dev",cronjob="aida-postgres-backup"}
+    values: 3000x20
+  - series: kube_job_status_start_time{namespace="ai-devsecops-dev",job_name="aida-postgres-backup-28900000"}
+    values: 2000x20
+  - series: kube_job_failed{namespace="ai-devsecops-dev",job_name="aida-postgres-backup-28900000",condition="true"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaPostgresBackupJobFailed
+    exp_alerts: []
+- name: intermediate backup pod retries do not fire the failed Job alert
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-dev",cronjob="aida-postgres-backup"}
+    values: 100x15
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-dev",cronjob="aida-postgres-backup"}
+    values: 550x15
+  - series: kube_job_status_start_time{namespace="ai-devsecops-dev",job_name="aida-postgres-backup-28900002"}
+    values: 580x15
+  - series: kube_job_failed{namespace="ai-devsecops-dev",job_name="aida-postgres-backup-28900002",condition="false"}
+    values: '0x15'
+  - series: kube_job_status_failed{namespace="ai-devsecops-dev",job_name="aida-postgres-backup-28900002",reason="Error"}
+    values: 2x15
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaPostgresBackupJobFailed
+    exp_alerts: []
+- name: stale PostgreSQL backup fires beyond 27 hours
+  interval: 5m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-dev",cronjob="aida-postgres-backup"}
+    values: 100x400
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-dev",cronjob="aida-postgres-backup"}
+    values: 100x400
+  alert_rule_test:
+  - eval_time: 28h
+    alertname: AidaPostgresBackupStale
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: backups
+        runbook: postgres-backup-stale
+        namespace: ai-devsecops-dev
+      exp_annotations: &id005
+        summary: No successful AI-DevSecOps PostgreSQL backup within the backup window.
+        description: The aida-postgres-backup CronJob has not reported a successful completion within 27 hours. Verify the
+          CronJob schedule, suspend state, PVC capacity, and failed Jobs.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-postgres-backup-stale
+- name: stale PostgreSQL backup fires when no success was ever recorded
+  interval: 5m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-postgres-backup"}
+    values: 100x400
+  alert_rule_test:
+  - eval_time: 28h
+    alertname: AidaPostgresBackupStale
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: backups
+        runbook: postgres-backup-stale
+        namespace: ai-devsecops-staging
+      exp_annotations: *id005
+- name: backup PVC usage fires
+  interval: 1m
+  input_series:
+  - series: kubelet_volume_stats_used_bytes{namespace="ai-devsecops-dev",persistentvolumeclaim="aida-postgres-backups"}
+    values: 4500000000x20
+  - series: kubelet_volume_stats_capacity_bytes{namespace="ai-devsecops-dev",persistentvolumeclaim="aida-postgres-backups"}
+    values: 5000000000x20
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AidaPostgresBackupPvcUsageHigh
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: backups
+        runbook: postgres-backup-pvc-usage-high
+        namespace: ai-devsecops-dev
+        persistentvolumeclaim: aida-postgres-backups
+      exp_annotations:
+        summary: AI-DevSecOps PostgreSQL backup PVC usage is above the starting threshold.
+        description: The aida-postgres-backups PersistentVolumeClaim is more than 85% full for 15 minutes. Check archive retention
+          pruning, failed or partial dumps, and PVC capacity; do not delete the only verified backup.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-postgres-backup-pvc-usage-high
+- name: failed PolicyReport forwarder Job fires
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-policy-report-forwarder"}
+    values: 100x20
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-staging",cronjob="aida-policy-report-forwarder"}
+    values: 1000x20
+  - series: kube_job_status_start_time{namespace="ai-devsecops-staging",job_name="aida-policy-report-forwarder-28900000"}
+    values: 2000x20
+  - series: kube_job_failed{namespace="ai-devsecops-staging",job_name="aida-policy-report-forwarder-28900000",condition="true"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaPolicyReportForwarderJobFailed
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: forwarder
+        runbook: policy-report-forwarder-job-failed
+        namespace: ai-devsecops-staging
+        job_name: aida-policy-report-forwarder-28900000
+      exp_annotations:
+        summary: An AI-DevSecOps PolicyReport forwarder Job failed.
+        description: The aida-policy-report-forwarder CronJob has a failed Job that started after its last successful forward.
+          Check bounded Job logs, API reachability, RBAC, and credential validity; never print the token or raw PolicyReports.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-policy-report-forwarder-job-failed
+- name: failed forwarder alert clears after a later success
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-policy-report-forwarder"}
+    values: 100x20
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-staging",cronjob="aida-policy-report-forwarder"}
+    values: 3000x20
+  - series: kube_job_status_start_time{namespace="ai-devsecops-staging",job_name="aida-policy-report-forwarder-28900000"}
+    values: 2000x20
+  - series: kube_job_failed{namespace="ai-devsecops-staging",job_name="aida-policy-report-forwarder-28900000",condition="true"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaPolicyReportForwarderJobFailed
+    exp_alerts: []
+- name: stale PolicyReport forwarder fires beyond 20 minutes
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-policy-report-forwarder"}
+    values: 100x35
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-staging",cronjob="aida-policy-report-forwarder"}
+    values: 100x35
+  alert_rule_test:
+  - eval_time: 30m
+    alertname: AidaPolicyReportForwarderStale
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: forwarder
+        runbook: policy-report-forwarder-stale
+        namespace: ai-devsecops-staging
+      exp_annotations: &id006
+        summary: AI-DevSecOps PolicyReport forwarding is stale.
+        description: The aida-policy-report-forwarder CronJob has not completed successfully for more than 20 minutes. The
+          dashboard index may lag Kyverno PolicyReports; check CronJob status, Jobs, API health, credentials, and network
+          policy.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-policy-report-forwarder-stale
+- name: stale PolicyReport forwarder fires when never successful
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-dev",cronjob="aida-policy-report-forwarder"}
+    values: 100x35
+  alert_rule_test:
+  - eval_time: 30m
+    alertname: AidaPolicyReportForwarderStale
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: forwarder
+        runbook: policy-report-forwarder-stale
+        namespace: ai-devsecops-dev
+      exp_annotations: *id006
+- name: ingress TLS expiry within 14 days fires
+  interval: 1m
+  input_series:
+  - series: nginx_ingress_controller_ssl_expire_time_seconds{namespace="ai-devsecops-staging",class="nginx",host="aida-staging.example.com",secret_name="aida-staging-tls"}
+    values: 500000x25
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AidaIngressTlsCertificateExpiring
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: ingress
+        runbook: ingress-tls-certificate-expiring
+        namespace: ai-devsecops-staging
+        host: aida-staging.example.com
+        secret_name: aida-staging-tls
+        class: nginx
+      exp_annotations:
+        summary: An AI-DevSecOps ingress TLS certificate is expiring soon.
+        description: An ingress-nginx certificate for an ai-devsecops-* namespace expires within 14 days (or has already expired).
+          Renew the certificate Secret and verify TLS serving; this alert only fires where the controller exposes certificate
+          expiry metrics.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-ingress-tls-certificate-expiring
+- name: ingress TLS alert stays quiet when controller metrics are absent
+  interval: 1m
+  input_series:
+  - series: up{job="security-api"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 8m
+    alertname: AidaIngressTlsCertificateExpiring
+    exp_alerts: []

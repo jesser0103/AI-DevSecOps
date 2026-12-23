@@ -21,6 +21,7 @@ and verification commands are in
 | Kyverno | `deploy/kyverno` | CEL policies for image provenance, digest pinning, pod security, and workload baseline; audit and enforce overlays |
 | Policy tests | `deploy/kyverno/tests` | Compliant, unsigned, wrong-identity, mutable-tag, privileged, privileged-init, migration, Job/CronJob, missing-probe, and unlabeled fixtures (28 expectations) |
 | PolicyReports | `scripts/forward_policy_reports.py` | Sanitized forwarding of Kyverno PolicyReports into the tenant-scoped dashboard API |
+| Observability alerts | `deploy/observability` | Prometheus-compatible alert rules, `promtool` rule tests, minimal scrape examples, and operator-tunable SLI/runbook documentation |
 | CI validation | `.github/workflows/ci.yml` `manifests` job | Kustomize build, structural policy checks, kubeconform, and Kyverno tests |
 | Code scanning | `scripts/filter_sarif.py` | Uploads HIGH/CRITICAL Trivy results to code scanning while keeping full SARIF artifacts |
 
@@ -98,7 +99,11 @@ A cluster running Kubernetes 1.31 or newer needs:
    store, and backup PVCs.
 5. A Prometheus-compatible scraper in the `monitoring` namespace if you want the
    policy-allowed metrics scrape path. API metrics require the generated
-   `SECURITY_SERVICE_METRICS_TOKEN`.
+   `SECURITY_SERVICE_METRICS_TOKEN`. Minimal scrape examples and alert rules for
+   API, worker, and the prerequisite controllers are in
+   [`deploy/observability/README.md`](../deploy/observability/README.md); every
+   alert links to a runbook in
+   [`phase6-operations.md`](phase6-operations.md#alert-runbooks).
 6. For production, External Secrets Operator (with the
    `external-secrets.io/v1` CRDs) and a `ClusterSecretStore` named `aida-secrets`
    backed by the organization's managed secret store.

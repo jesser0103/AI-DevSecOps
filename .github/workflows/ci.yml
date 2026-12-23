@@ -285,8 +285,26 @@ jobs:
           "$RUNNER_TEMP/bin/kubeconform" -v
           "$RUNNER_TEMP/bin/kyverno" version
 
+      - name: Install pinned promtool
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location \
+            --output /tmp/prometheus.tar.gz \
+            "https://github.com/prometheus/prometheus/releases/download/v3.1.0/prometheus-3.1.0.linux-amd64.tar.gz"
+          tar --extract --gzip --file /tmp/prometheus.tar.gz \
+            --strip-components=1 --directory "$RUNNER_TEMP/bin" \
+            prometheus-3.1.0.linux-amd64/promtool
+          "$RUNNER_TEMP/bin/promtool" --version
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
       - name: Validate the deployment security contract
         run: python scripts/validate_manifests.py
+
+      - name: Validate Prometheus alert rules
+        run: promtool check rules deploy/observability/rules/aida-alerts.yaml
+
+      - name: Test Prometheus alert rules
+        run: promtool test rules deploy/observability/tests/aida-alerts.test.yaml
 
       - name: Validate Kubernetes resource schemas
         run: |

@@ -653,8 +653,12 @@ container.
   server has no authentication or TLS; keep it on a private interface and put
   TLS and access control in front of Grafana and Prometheus.
 - Prometheus and Grafana are provided as a local stack, not a managed
-  production monitoring service. Alert rules, long-term storage, and backup
-  automation are deployment-specific.
+  production monitoring service. Prometheus-compatible alert rules, `promtool`
+  tests, minimal scrape examples, operator-tunable starting SLI thresholds, and
+  per-alert runbooks ship in `deploy/observability/` and
+  [`phase6-operations.md`](phase6-operations.md#alert-runbooks); wiring the
+  cluster's Prometheus/Alertmanager receiver, long-term storage, and backup
+  automation remains deployment-specific.
 - Pipeline-declared model metadata is an attestation: the service validates its
   shape but cannot independently prove which model ran outside the worker. Use
   `LLM_ENABLED=true` when the service must invoke and observe the model itself.

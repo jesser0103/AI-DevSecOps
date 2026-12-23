@@ -6,13 +6,16 @@ substitute for CI validation and does not claim that any real production
 cluster has been provisioned. Historical Phase 5 evidence remains in
 [`phase5-acceptance.md`](phase5-acceptance.md).
 
-Phase 6 is not complete. This record currently covers work item 1 (automated
-in-cluster PolicyReport forwarding) and work item 2 (GitOps promotion, drift,
-and rollback safety, except Argo CD status alerts, which are owned by work
-item 3). Alert delivery, backup and DR, retention, and edge/scale work remain
-future work items; in particular, **no cluster-side alert is delivered** by
-this change. Failed Jobs and CronJob status are exposed for the alert rules
-owned by work item 3.
+Phase 6 is not complete. This record covers work item 1 (automated in-cluster
+PolicyReport forwarding), work item 2 (GitOps promotion, drift, and rollback
+safety), and work item 3 (observability alert rules, `promtool` tests, minimal
+scrape examples, operator-tunable SLI thresholds, per-alert runbooks, and
+disposable-`kind` alert-delivery evidence). Backup and DR, retention, and
+edge/scale work remain future work items. The delivery recorded for work item 3
+is disposable-cluster drill evidence only; it does not claim that a production
+monitoring stack or Alertmanager receiver is configured. Historical notes in
+the work item 1 and 2 sections that no alert was delivered describe those
+earlier runs only.
 
 ## Work item 1: automated in-cluster PolicyReport forwarding (2026-12-20)
 
@@ -459,3 +462,137 @@ Performed on disposable cluster `aida-phase6-work2` (Kubernetes v1.31.0,
    schema migration requires restoring a verified database backup first.
    Argo CD was not installed in this cluster; sync-policy enforcement remains
    checked statically by `scripts/validate_manifests.py` and in Git.
+
+## Work item 3: observability alerts, runbooks, and delivery drill (2026-12-23)
+
+### Shipped observability contract
+
+- `deploy/observability/rules/aida-alerts.yaml` is the single plain Prometheus
+  rule source: 24 alerts in 8 groups covering API availability, metrics-refresh
+  errors, 5xx ratio, and p95 latency; worker availability, queue depth/growth,
+  oldest-job age, stale-lock recovery, and repeated failures; evidence
+  verification and artifact digest mismatches; Kyverno enforced-policy
+  failures and unexpected admission denials; Argo CD drift, failed syncs,
+  degraded/unknown health, and unexpected production/enforcement auto-sync;
+  dev/staging PostgreSQL backup Job failure, backup age, and backup PVC usage;
+  forwarder Job failure and stale forwarding; and conditional ingress TLS
+  certificate expiry. All annotations are static and every alert carries a
+  `runbook` label plus `runbook_url` annotation.
+- `deploy/observability/tests/aida-alerts.test.yaml` has 34 `promtool` test
+  groups and 57 alert assertions: one healthy-baseline group proving all 24
+  alerts stay quiet on healthy input, firing cases for every alert, and
+  recovery-clear cases for API scrape unavailability, backup Job failure, and
+  forwarder Job failure.
+- `deploy/observability/scrape/prometheus.yml` provides minimal scrape examples
+  for `security-api` (Bearer auth via read-only mounted `credentials_file` from
+  the existing `SECURITY_SERVICE_METRICS_TOKEN` flow), `security-worker`
+  (private, no auth/TLS, cluster-internal Service DNS only), and the
+  prerequisite `kube-state-metrics`, Kyverno, Argo CD, and ingress-nginx
+  targets.
+- `deploy/observability/README.md` and `docs/phase6-operations.md` define the
+  operator-tunable SLI/threshold table (starting values, not production SLOs),
+  plain-Prometheus/Prometheus-Operator portability without a duplicate rule
+  source, all 24 per-alert runbooks (symptom, query, likely causes, safe
+  mitigation, rollback and escalation, recovery verification), metrics-token
+  rotation, forwarder backlog drain, failed-backup/restore expectations, and
+  production rollback. The metric token stays in the existing Kubernetes
+  Secret/External Secrets flow; worker metrics privacy stays enforced by
+  `aida-worker-ingress` (namespace `monitoring`, TCP `9101`) with no auth/TLS
+  added to the worker endpoint.
+- `scripts/validate_manifests.py` validates the alert catalogue, rule labels,
+  static annotations, runbook links and anchors, scrape auth and target
+  privacy, and the worker metrics privacy contract; `tests/test_observability_rules.py`
+  covers the contract and mutation failures. `.github/workflows/ci.yml`'s
+  `manifests` job installs pinned Prometheus v3.1.0 `promtool` and runs
+  `promtool check rules` and `promtool test rules` alongside the manifest
+  validator.
+
+### Static verification (2026-12-23)
+
+- `promtool check rules deploy/observability/rules/aida-alerts.yaml`:
+  `SUCCESS: 24 rules found`.
+- `promtool test rules deploy/observability/tests/aida-alerts.test.yaml`:
+  `SUCCESS`.
+- `python scripts/validate_manifests.py` (kustomize v5.8.3): all
+  `kubernetes/dev`, `kubernetes/staging`, `kubernetes/production`,
+  `kyverno/audit`, `kyverno/enforce`, `argocd`, and `observability` checks `ok`.
+- `pytest -q tests/test_observability_rules.py tests/test_validate_manifests.py`:
+  `115 passed`.
+- `ruff check .`, `ruff format --check .`, `mypy src`, and `git diff --check`:
+  passed.
+- Repo-wide `pytest` using the CI workflow's documented deselect list:
+  `601 passed, 5 deselected`.
+
+### Disposable-`kind` failure-injection delivery drill (2026-12-23)
+
+Performed on disposable cluster `aida-phase6-alerts` (kind v0.33.0, Kubernetes
+v1.37.0, one control-plane node; kubectl v1.37.1 client / v1.37.0 server;
+Docker 29.9.3). The cluster and temporary drill files were deleted afterward.
+
+1. **Application and monitoring fixture:** deployed the `ai-devsecops-staging`
+   overlay from a temporary render with disposable image overrides only
+   (`aida-service:phase6`, `local/postgres:pinned` matching
+   `postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6`,
+   and `local/versitygw:pinned` matching
+   `versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158`)
+   with the forwarder CronJob suspended; no committed manifest was changed.
+   Secrets were created through `bootstrap-secrets.sh`. Both migrations and the
+   bucket initialization Job completed (`aida-migrate` retried once while
+   PostgreSQL started) and the actual `aida-api` and `aida-worker` Deployments
+   became Ready.
+2. **Prometheus, Alertmanager, and local receiver:** deployed Prometheus
+   v3.1.0, Alertmanager v0.28.1, and an in-cluster webhook receiver
+   (`python:3.12-alpine`) in namespace `monitoring`. Prometheus mounted the
+   committed rule file byte-identically (SHA-256
+   `27e91e3d4b2842d0a770d870a70ea611eaaf10123fd38948ae0e16cf5157e853`)
+   and the committed `scrape/prometheus.yml` with only the operator additions of
+   `rule_files` and `alerting.alertmanagers`
+   (`alertmanager.monitoring.svc.cluster.local:9093`, now documented in the
+   README). Only the
+   `SECURITY_SERVICE_METRICS_TOKEN` key from `aida-service-secrets` was copied
+   to a monitoring-namespace Secret for the read-only `credentials_file`; its
+   value was never displayed, committed, or placed in a label or rule.
+3. **Baseline:** `security-api` and `security-worker` targets were `up` with
+   the documented token flow and NetworkPolicy path, and all 8 loaded rule
+   groups (24 rules) had zero active alerts. The worker metrics endpoint timed
+   out from the `ai-devsecops-staging` API pod and scraped successfully from
+   `monitoring`, confirming the `aida-worker-ingress` boundary. Absent
+   prerequisite controller targets (KSM, Kyverno, Argo CD, ingress-nginx)
+   reported target-down errors but fired no alerts because their series did not
+   exist.
+4. **Injection and initial gap:** scaling `deployment/aida-api` in
+   `ai-devsecops-staging` to `0` at 10:45:02 UTC made Prometheus evaluate
+   `AidaApiUnavailable` to firing (first observed at 10:47:40 UTC) but no
+   webhook was delivered because the temporary Prometheus config omitted
+   `alerting.alertmanagers`. After adding that operator wiring and restarting
+   Prometheus (API still scaled to 0), `AidaApiUnavailable` entered `pending` at
+   10:51:07 UTC and `firing` at 10:53:05 UTC. The README and operations guide
+   now call out this required wiring.
+5. **Delivery and recovery:** the webhook receiver recorded the `firing`
+   notification at 10:53:05 UTC with one alert: labels
+   `alertname=AidaApiUnavailable`, `severity=critical`, `component=api`,
+   `runbook=api-unavailable`, `job=security-api`; annotations were the static
+   `summary`, `description`, and
+   `runbook_url=https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-api-unavailable`.
+   Scaling `deployment/aida-api` back to `1` at 10:53:21 UTC restored
+   `up=1`; the alert cleared, active alerts returned to 0, and the receiver
+   recorded the `resolved` notification at 10:54:05 UTC for the same
+   label/runbook.
+6. **Payload/log hygiene:** receiver logs contained only
+   `{"received": 1, "status": "firing"}` and
+   `{"received": 1, "status": "resolved"}`. The webhook payload had only the
+   static rule labels/annotations and no templated instance data. An audit
+   checked all decoded Secret values of at least 8 bytes in namespaces
+   `ai-devsecops-staging` and `monitoring` (7 values) against the webhook
+   payload and the Prometheus, Alertmanager, and receiver logs: zero
+   occurrences. Forbidden markers (`Authorization`, `Bearer `,
+   `SECURITY_SERVICE_METRICS_TOKEN`, `AIDA_API_TOKEN`, `postgresql`,
+   `password`) also had zero occurrences.
+
+Scope limitations: only API availability alert delivery was exercised live in
+the disposable cluster; the other 23 alerts are covered by `promtool` synthetic
+rule tests and contract tests, not live failure injection. No prerequisite
+controllers, Argo CD, ingress-nginx, or production monitoring receiver were
+installed or configured, no raw PolicyReports/source/prompts were placed in
+alerts or logs, and no production promotion or Argo CD sync occurred. Backup/DR,
+retention, and edge/scale items remain future work.
