@@ -1,0 +1,114 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: aida-restore-drill
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+  labels:
+    app.kubernetes.io/name: aida-restore-drill
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: ai-devsecops-backup
+    app.kubernetes.io/managed-by: kustomize
+    security.aida.io/owner: platform-security
+    security.aida.io/data-classification: confidential
+spec:
+  # Weekly Sunday 04:43 UTC, after the nightly backup (02:17) and offsite copy
+  # (03:47). Selects the newest aida-*.dump, verifies its .sha256 sidecar,
+  # restores only into the scratch PostgreSQL Service, verifies the Alembic
+  # revision and representative rows, and drops the scratch database.
+  schedule: "43 4 * * 0"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: aida-restore-drill
+            app.kubernetes.io/instance: aida
+            app.kubernetes.io/component: backup
+            app.kubernetes.io/part-of: ai-devsecops-backup
+            app.kubernetes.io/managed-by: kustomize
+            security.aida.io/owner: platform-security
+            security.aida.io/data-classification: confidential
+        spec:
+          serviceAccountName: aida-restore-drill
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          terminationGracePeriodSeconds: 30
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: restore-drill
+              image: ghcr.io/jesser0103/ai-devsecops:main
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/sh
+                - -c
+              args:
+                - |
+                  set -eu
+                  latest="$(find /backups -maxdepth 1 -type f -name 'aida-*.dump' -print | LC_ALL=C sort | tail -n 1)"
+                  if [ -z "$latest" ]; then
+                    echo "no PostgreSQL backup archive found in /backups" >&2
+                    exit 1
+                  fi
+                  echo "restoring $latest into the scratch PostgreSQL service"
+                  exec security-admin restore-drill \
+                    --archive "$latest" \
+                    --rpo-target-seconds 86400 \
+                    --rto-target-seconds 3600
+              env:
+                # Live URL is used only by the drill's name/server guard so it
+                # can refuse any target colliding with the live database.
+                - name: SECURITY_SERVICE_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: aida-service-secrets
+                      key: SECURITY_SERVICE_DATABASE_URL
+                - name: AIDA_RESTORE_SCRATCH_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: aida-restore-drill-secrets
+                      key: AIDA_RESTORE_SCRATCH_DATABASE_URL
+                - name: HOME
+                  value: /tmp
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: aida-postgres-backups
+                readOnly: true
+            - name: tmp
+              emptyDir:
+                sizeLimit: 64Mi

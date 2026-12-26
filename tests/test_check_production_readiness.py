@@ -573,6 +573,27 @@ def test_in_cluster_data_and_backup_resources_are_rejected(path: Path) -> None:
     assert "in_cluster_data" in {failure["check"] for failure in summary["failures"]}
 
 
+@pytest.mark.parametrize(
+    "component",
+    ["offsite-backup", "restore-drill", "artifact-retention"],
+)
+def test_opt_in_components_are_rejected_in_production(component: str) -> None:
+    component_dir = REPO / "deploy" / "kubernetes" / "components" / component
+    kustomization = yaml.safe_load(
+        (component_dir / "kustomization.yaml").read_text(encoding="utf-8")
+    )
+    assert kustomization["kind"] == "Component"
+    for resource in kustomization["resources"]:
+        for document in _load(component_dir / resource):
+            documents = _replaced_documents()
+            documents.append(document)
+            summary = _summary(documents)
+            assert summary["ok"] is False
+            check = summary["checks"]["in_cluster_data"]
+            assert check["ok"] is False
+            assert f"{document.value.get('kind')}/" in _failure_text(summary)
+
+
 def test_in_cluster_database_image_is_rejected_even_when_renamed() -> None:
     documents = _replaced_documents()
     postgres = _load(POSTGRES_DIR / "postgres-statefulset.yaml")[0]

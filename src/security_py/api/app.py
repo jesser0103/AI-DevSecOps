@@ -22,7 +22,11 @@ from ..service.artifacts import create_artifact_store
 from ..service.bootstrap import run_migrations
 from ..service.config import ServiceSettings
 from ..service.db import create_engine, create_session_factory
-from ..service.metrics import ServiceMetrics, refresh_queue_metrics
+from ..service.metrics import (
+    ServiceMetrics,
+    refresh_queue_metrics,
+    refresh_retention_metrics,
+)
 from ..service.ratelimit import SlidingWindowRateLimiter, rate_limit_key
 from ..service.telemetry import configure_telemetry
 from .routes import page_router, router
@@ -185,6 +189,7 @@ def create_app(settings: ServiceSettings | None = None) -> FastAPI:
         try:
             async with sessions() as session:
                 await refresh_queue_metrics(session, service_metrics)
+                await refresh_retention_metrics(session, service_metrics)
         except Exception:
             service_metrics.scrape_errors.inc()
             logger.exception("Unable to refresh queue metrics")

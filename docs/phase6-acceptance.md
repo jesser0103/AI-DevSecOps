@@ -596,3 +596,284 @@ controllers, Argo CD, ingress-nginx, or production monitoring receiver were
 installed or configured, no raw PolicyReports/source/prompts were placed in
 alerts or logs, and no production promotion or Argo CD sync occurred. Backup/DR,
 retention, and edge/scale items remain future work.
+
+## Work item 4: backups, offsite copies, restore drills, and retention (2026-12-26)
+
+This section extends the Phase 6 record for work items 4 and 5. It preserves
+the historical work item 1-3 evidence above; the statements there that
+backup/DR, retention, and edge/scale work remained future items described the
+state at the time of those earlier runs.
+
+### Environment
+
+| Component | Version / reference |
+|---|---|
+| Branch / base | `phase6/backup-dr-retention` from `main` `dd1d87c` (no push, PR, merge, or production sync performed) |
+| Kubernetes | v1.36.1 server, kind v0.33.0, single control-plane node `aida-phase6-dr4-control-plane` |
+| kubectl / Kustomize | kubectl v1.37.1; Kustomize v5.8.3 |
+| Namespace / tenant | `ai-devsecops-staging` / `demo` |
+| Service image / tools | local `aida-service:phase6`; PGDG `postgresql-client-16` with `pg_restore` 16.16 in the service image |
+| PostgreSQL / object store | pinned `postgres:16-alpine` and `versity/versitygw:v1.12.0` loaded into the kind node for the offline disposable run (`local/postgres:pinned`, `local/versitygw:pinned`) |
+| Simulated offsite | second single-node VersityGW pod/Service `aida-offsite-store-0` with an `emptyDir`; bucket `aida-offsite-backups`, prefix `postgres-backups` (separate bucket/prefix, not real offsite storage) |
+| Observability | Prometheus v3.1.0, Alertmanager v0.28.1, kube-state-metrics v2.15.0, static webhook receiver in `monitoring` |
+| Edge | ingress-nginx controller v1.12.1 in namespace `ingress-nginx`, self-signed `aida-staging-tls` Secret |
+
+The three opt-in components (`offsite-backup`, `restore-drill`,
+`artifact-retention`) were enabled only in a temporary rendered staging
+overlay for this disposable run. The repository's dev/staging/production
+overlays remain unchanged and include none of them by default.
+
+### Implementation and static validation
+
+- The nightly backup CronJob writes `pg_dump -Fc` archives verified with
+  `pg_restore --list`, writes and verifies a one-line `.sha256` sidecar with
+  `sha256sum -c`, prunes archives with their sidecars, and removes a partial
+  archive and sidecar through an EXIT trap if the run fails before verification.
+  `tests/test_validate_manifests.py` includes mutation tests rejecting missing
+  sidecar verification, pruning/verification gaps, and removal of the partial
+  cleanup commands.
+- `src/security_py/service/offsite.py` requires a 32-byte base64
+  `OFFSITE_BACKUP_ENCRYPTION_KEY` supplied separately through
+  `aida-offsite-secrets`, encrypts verified archives client-side with chunked
+  AES-256-GCM (`AIDAOFFSITE1\n`, `aida-offsite-backup-v1`, per-chunk AAD),
+  uploads `.enc` and manifest `.json` objects, downloads/decrypts/verifies them,
+  and best-effort deletes both remote objects on failure. The CLI emits bounded
+  JSON (`scanned`/`uploaded`/`verified`/`failed`/`ok`, sanitized error category)
+  and exits non-zero unless all scanned archives verify.
+- `src/security_py/service/restore.py` requires an explicit
+  `AIDA_RESTORE_SCRATCH_DATABASE_URL` whose database name matches
+  `aida_restore_drill_[a-z0-9_]{1,42}`, rejects system databases and collisions
+  with the live database URL's database name or host/port, verifies the archive
+  sidecar, checks the single packaged Alembic head, restores with
+  `pg_restore --exit-on-error --no-owner --no-privileges --clean --if-exists`
+  into the scratch database only, verifies Alembic revision and representative
+  `tenant`/`scan_job`/`findings`/`evidence` rows, drops the scratch database in
+  a `finally` block, and reports bounded RPO/RTO fields with non-zero exit on
+  any failure or target breach.
+- `src/security_py/service/retention.py` and migration
+  `4f7a2c9d1e03_add_retention_runs.py` add advisory/SQLite run locking, bounded
+  batch size (1-1000), retention window >= 1 day, tenant filtering, blob-first
+  batch deletion, `retention_runs` audit rows, sanitized failure accounting, and
+  `security_artifact_retention_*` API metrics. The opt-in CronJob defaults to
+  `prune-artifacts --dry-run`; reviewed live mode requires removing `--dry-run`,
+  `security.aida.io/retention-mode: "live"`, and
+  `security.aida.io/retention-live-delete: "approved"`. Validator mutation tests
+  reject unsafe args, missing locks/approvals, and production inclusion.
+- Production exclusions are enforced by `scripts/validate_manifests.py` and
+  `scripts/check_production_readiness.py` (resource names/prefixes, component
+  labels, `part-of` labels, and in-cluster data/backup images), with tests for
+  every opt-in component resource and production readiness. `kustomize build`
+  of the default dev/staging/production overlays contains no
+  `aida-offsite-backup`, `aida-restore-drill`, `aida-restore-scratch`, or
+  `aida-artifact-retention` resource, so no retention Job runs by default.
+- Seven new alert rules cover offsite/restore/retention Job failure, staleness,
+  and recorded retention-run failure, joining the existing PostgreSQL backup
+  rules for 31 total rules. Freshness queries use
+  `kube_cronjob_status_last_successful_time or kube_cronjob_created` so newly
+  created CronJobs do not alert immediately. Every new alert has a matching
+  runbook section in [`phase6-operations.md`](phase6-operations.md#alert-runbooks).
+- Operations documentation records opt-in prerequisites, bucket
+  versioning/object-lock/lifecycle and key-custody guidance, scratch-drill and
+  RPO/RTO fields, live-retention preconditions, production responsibilities,
+  and explicit production prerequisites. `bootstrap-secrets.sh` supports
+  `AIDA_BOOTSTRAP_OFFSITE=1` and `AIDA_BOOTSTRAP_RESTORE_DRILL=1` (rejected in
+  production) and never prints secret values; `bash -n` passes.
+
+Static checks in the final tree:
+
+- CI-equivalent `pytest tests ...` (excluding `tests/test_vulnerability.py`
+  and the five Ollama-dependent logic-bomb tests): `685 passed, 5 deselected`.
+- Focused `pytest tests/test_validate_manifests.py -q`: `140 passed`.
+- `ruff check .` passed; `ruff format --check .` reported 206 files already
+  formatted; `mypy src` found no issues in 64 source files.
+- `promtool check rules` found 31 rules; `promtool test rules` passed.
+- `scripts/validate_manifests.py` returned `ok` for `kubernetes/dev`,
+  `kubernetes/staging`, `kubernetes/production`, `kyverno/audit`,
+  `kyverno/enforce`, `argocd`, `kubernetes/opt-in-components`, and
+  `observability`; `uv lock --check` resolved 108 packages.
+
+### Disposable-kind evidence
+
+1. **Verified archive and offsite copy:** `aida-postgres-backup-manual-1`
+   produced `aida-20261225T141431Z.dump` (35726 bytes) plus its 93-byte
+   `.sha256` sidecar. The archive passed `pg_restore --list` and `sha256sum -c`.
+   `aida-offsite-backup-manual-1` reported
+   `{"failed": 0, "ok": true, "scanned": 1, "uploaded": 1, "verified": 1}`
+   with archive status `verified`. The read-only probe listed exactly
+   `postgres-backups/aida-20261225T141431Z.dump.enc` and
+   `postgres-backups/aida-20261225T141431Z.dump.json`, with
+   `manifest_encryption: "AES-256-GCM-chunked"`, plaintext size 35726 bytes,
+   ciphertext size 35783 bytes, plaintext SHA-256
+   `e7eff58ffc2fd0d954bed1d53f0fbfef25b2aa5bf3f13a6601e989e5e831c683`,
+   and ciphertext SHA-256
+   `fafc0c07d8fa9852fe3e5b51708b5fdb118175281fc33609543c14cd2df5441c`.
+   All probe checks were `true`: format header, key not embedded in ciphertext
+   or manifest, sidecar matches manifest, decrypted bytes match sidecar,
+   plaintext size, ciphertext digest/size match, and expected objects present.
+   Re-upload uses fresh randomness, so an earlier ciphertext digest differed
+   while the plaintext digest stayed identical.
+2. **Scratch restore drill:** `aida-restore-drill-manual-3` restored into
+   ephemeral database `aida_restore_drill_bootstrap` and reported
+   `ok: true`, `scratch_cleaned_up: true`,
+   expected/restored Alembic revision `4f7a2c9d1e03`, and row counts
+   `tenants: 2, scan_jobs: 3, findings: 3, evidence: 3, artifacts: 3`.
+   Representative rows verified for `tenant`, `scan_job`, `findings`, and
+   `evidence`. RPO was `74544.435` seconds against an `86400`-second target
+   (`rpo_within_target: true`), RTO was `0.491` seconds against a `3600`-second
+   target (`rto_within_target: true`), total duration was `0.995` seconds, and
+   `backup_created_at_source` was `filename` (`2026-12-25T14:14:31Z`). The live
+   database was never the restore target.
+3. **Corrupt/truncated archive failure:** a 31-byte corrupt
+   `aida-20991231T235959Z.dump` was injected into the backup PVC beside the
+   verified archive. The offsite and restore drill Jobs failed checksum
+   verification on their retries, emitted `AidaOffsiteBackupJobFailed` and
+   `AidaRestoreDrillJobFailed` (firing at 11:04:38 and 11:04:39 UTC and
+   delivered to the webhook receiver), and the failed Jobs were cleaned up
+   without touching the live database. A cleanup/listing Job then showed the
+   backup PVC contained only the good archive and its `.sha256` sidecar. A
+   separate injected failed backup Job raised and delivered the existing
+   `AidaPostgresBackupJobFailed` alert (11:06:25 UTC); the backup shell's EXIT
+   trap was also exercised directly to confirm a failed dump removes both the
+   archive and sidecar.
+4. **Failed offsite upload:** the offsite Service was temporarily pointed at
+   a failing HTTP endpoint that returned HTTP 500 for every request while
+   leaving the good object store unchanged. Manual Job
+   `aida-offsite-backup-fail-upload-3` reached `BackoffLimitExceeded`
+   (`startTime` 11:17:01Z), and a retained-log pod run exited `1` with bounded
+   output `{"failed": 1, "ok": false, "scanned": 1, "uploaded": 0,
+   "verified": 0}` and per-archive status `failed`/sanitized error
+   `unexpected S3UploadFailedError`. `AidaOffsiteBackupJobFailed` fired
+   (`activeAt` 11:17:33Z) and the receiver logged the firing notification at
+   11:17:38Z. The failing endpoint accepted no objects; unit tests cover
+   best-effort deletion of both remote objects on upload/verification failure.
+   After restoring the good endpoint, a post-failure probe again returned
+   `ok: true` with only the two expected keys (no leftover partial `.enc` or
+   `.json`). The live database fingerprint was unchanged from the post-live-run
+   state (2 artifacts, 3 evidence, 3 findings, 2 repositories, 3 scan jobs,
+   2 tenants, 2 retention runs; blobs only `tenants/demo/recent.sarif` 65 bytes
+   and `tenants/other/expired.sarif` 67 bytes).
+5. **Retention dry-run and controlled live prune:** seeded fixture data
+   contained two expired artifacts and one unexpired artifact. The manual
+   dry-run Job printed `Would delete 2 artifact(s) (133 bytes) created before
+   2026-11-26T11:02:36.398164+00:00.` and wrote a `retention_runs` row with
+   `status=succeeded, dry_run=true, deleted=2, deleted_bytes=133, failed=0`;
+   no artifact rows or blobs were removed. A controlled live pass scoped with
+   `--tenant demo` printed `Deleted 1 artifact(s) (66 bytes) created before
+   2026-11-26T11:03:03.683681+00:00.` and recorded
+   `status=succeeded, dry_run=false, tenant_slug=demo, deleted=1,
+   deleted_bytes=66, failed=0`. Afterwards only the two expected artifact rows
+   and blobs remained (`tenants/demo/recent.sarif` 65 bytes,
+   `tenants/other/expired.sarif` 67 bytes; the other tenant's expired artifact
+   was left intact by the tenant filter), while evidence (3), findings (3),
+   repositories (2), scan_jobs (3), tenants (2), and both `retention_runs` audit
+   rows remained. The API `/metrics` target exposed the latest live-run gauges:
+   `security_artifact_retention_last_run_timestamp_seconds=1798282983.683681`,
+   `last_success_timestamp_seconds=1798282985.440564`,
+   `last_reported_artifacts=1`, `last_deleted_bytes=66`,
+   `last_failed_deletions=0`, `last_dry_run=0`, `last_run_failed=0`.
+   `security-api` and `security-worker` Prometheus targets were both `up`.
+6. **Alert delivery hygiene and cleanup:** the webhook receiver logged only
+   bounded alert labels (`alertname`, `component`, `job`, `runbook`,
+   `severity`) and `firing`/`resolved` status, with no secret values, raw
+   PolicyReports, source, or prompts. Injected failed Jobs were removed; the
+   backup/offsite/restore failure alerts cleared (with resolved notifications
+   delivered). One unrelated pre-existing `AidaPolicyReportForwarderStale`
+   warning remained because the staging PolicyReport forwarder credential was
+   not bootstrapped in this DR-focused cluster (the forwarder CronJob was
+   suspended again after verification); it is not a backup, restore, retention,
+   or edge alert.
+
+Scope limitations for item 4: the offsite store was a second in-cluster
+VersityGW instance/bucket on `emptyDir`, not a real separate provider, region,
+or durable bucket, and bucket versioning/object lock/lifecycle/key-custody
+rotation were not exercised against a cloud service. The restore drill used a
+single-node scratch PostgreSQL in kind and a small seeded database; its
+sub-second RTO is evidence of procedure correctness, not a production SLA.
+Retention failure/staleness alert paths were covered by `promtool` tests and
+unit tests rather than live fault injection; concurrent live Jobs were not
+load-tested. No cloud resources, managed PostgreSQL/S3, provider PITR/restore,
+or production data were used or modified, and production does not install any
+of these in-cluster components.
+
+## Work item 5: API scale limits and edge protection (2026-12-26)
+
+### Implementation and static validation
+
+- Staging and production Ingresses apply bounded ingress-nginx edge limits:
+  staging `limit-rps: "10"`, `limit-connections: "20"`; production
+  `limit-rps: "20"`, `limit-connections: "40"`; both use
+  `limit-burst-multiplier: "3"`. Production keeps HSTS including subdomains.
+  Dev has no Ingress. `scripts/validate_manifests.py` rejects missing, zero,
+  negative, non-integer, unlimited, out-of-range, or whitelisted limits and
+  rejects the ignored Ingress status-code annotation keys.
+- Testing against real ingress-nginx exposed that
+  `nginx.ingress.kubernetes.io/limit-req-status-code` and
+  `limit-conn-status-code` are not per-Ingress annotations: they are global
+  controller ConfigMap settings (default `503`) and the Ingress annotations are
+  silently ignored. The manifests and validator now reject those misleading
+  annotations, and the operations documentation makes setting
+  `limit-req-status-code: "429"` and `limit-conn-status-code: "429"` in the
+  ingress-nginx controller ConfigMap an explicit operator prerequisite so
+  throttling is distinguishable from upstream failures. No repository
+  controller ConfigMap is deployed for real clusters.
+- Documentation explains that ingress-nginx limits are per controller
+  instance/client IP and complement, not replace, the per-process
+  `RATE_LIMIT_REQUESTS`/`RATE_LIMIT_HOST_MULTIPLIER` API limiter; multi-replica
+  ingress controllers need a shared edge limit (for example cloud LB/WAF).
+  No Redis or new stateful dependency was added.
+- Replica guidance records dev/staging `1/1`, production `3 API / 4 worker`
+  with topology spread, sizing, and PDBs; SQLAlchemy pool math
+  (`(api_replicas + worker_replicas) * 15` potential connections), queue/worker
+  concurrency and capacity checks, metrics token handling, and manual-sync
+  rules before scaling. API `/metrics` requires the bearer
+  `SECURITY_SERVICE_METRICS_TOKEN` read from a read-only Prometheus
+  `credentials_file` (never inline); worker metrics on TCP 9101 remain
+  unauthenticated by design and are restricted to the `monitoring` namespace by
+  `aida-worker-ingress`. The guidance is linked from
+  [`phase4-service.md`](phase4-service.md), [`phase5-kubernetes.md`](phase5-kubernetes.md),
+  [`threat-model.md`](threat-model.md), and
+  [`phase6-operations.md`](phase6-operations.md#api-scale-edge-protection).
+
+Static checks for the item 5 manifest/rule changes are the same final run
+listed above (`validate_manifests.py` all areas `ok`; `test_validate_manifests.py`
+140 passed; 31 Prometheus rules/test passed; Ruff/Mypy/`uv lock --check` clean).
+
+### Disposable-kind evidence
+
+1. **Controller and normal traffic:** ingress-nginx v1.12.1 ran on a kind node
+   labeled `ingress-ready=true` with the `nginx` IngressClass. The staging
+   Ingress used `Host: aida-staging.example.com` and self-signed TLS Secret
+   `aida-staging-tls`. Port-forward checks observed HTTP `/healthz` returning
+   `308` to `https://aida-staging.example.com/healthz`; HTTPS `/healthz`
+   returned `200` with body `{"status":"ok"}` and header
+   `Strict-Transport-Security: max-age=31536000; includeSubDomains`. The
+   generated nginx configuration contained `rate=10r/s`, `burst=30 nodelay`,
+   and `limit_conn ... 20`.
+2. **Status-code prerequisite verified and fixed:** before the fix, 60 rapid
+   HTTPS requests produced `32` x `200` and `28` x `503` even with the
+   status-code annotations present; the generated config kept
+   `limit_req_status 503; limit_conn_status 503;`. After removing the ignored
+   annotations from the manifests/validator and setting the controller
+   ConfigMap `limit-req-status-code: "429"` and `limit-conn-status-code: "429"`,
+   the generated config showed `limit_req_status 429; limit_conn_status 429;`
+   and an identical 60-request burst produced `32` x `200` and `28` x `429`
+   (first `429` at request index 32). After a 4-second cooldown, `/healthz`
+   returned `200 {"status":"ok"}`, confirming throttling is bounded and normal
+   traffic recovers.
+3. **Metrics authentication and scrape boundaries:** an unauthenticated
+   in-pod `GET http://127.0.0.1:8080/metrics` returned `401` with
+   `WWW-Authenticate: Bearer`, while `GET /healthz` returned `200`. Prometheus
+   active targets showed `security-api` (`http://aida-api.../metrics`) and
+   `security-worker` (`http://aida-worker-metrics...:9101/metrics`) both
+   `health=up`; no token or credential value was printed in logs or evidence.
+
+Scope limitations for item 5: the live burst was a single client against one
+ingress-nginx controller in kind; multi-replica ingress controllers, cloud
+load-balancer/WAF shared quotas, real DNS/TLS certificate issuance, TLS
+version configuration, production monitoring receiver wiring, and production
+API/worker replica scaling were not exercised. The staging default is one API
+and one worker replica, the per-process API limiter remains local to each
+process, and no Redis or new shared state was introduced; these operational
+prerequisites and limits are documented for the operator instead of being
+silently simulated. No production promotion, auto-merge, auto-sync, or
+production cluster change was performed.

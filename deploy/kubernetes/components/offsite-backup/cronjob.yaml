@@ -1,0 +1,111 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: aida-offsite-backup
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+  labels:
+    app.kubernetes.io/name: aida-offsite-backup
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: ai-devsecops-backup
+    app.kubernetes.io/managed-by: kustomize
+    security.aida.io/owner: platform-security
+    security.aida.io/data-classification: confidential
+spec:
+  # Runs after the nightly aida-postgres-backup CronJob (02:17 UTC) has
+  # produced and verified an archive. Every archive is re-verified against its
+  # .sha256 sidecar before encryption, upload, and download verification.
+  schedule: "47 3 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: aida-offsite-backup
+            app.kubernetes.io/instance: aida
+            app.kubernetes.io/component: backup
+            # Keep distinct from aida-app-egress's part-of selector so only
+            # aida-offsite-backup-egress governs this pod.
+            app.kubernetes.io/part-of: ai-devsecops-backup
+            app.kubernetes.io/managed-by: kustomize
+            security.aida.io/owner: platform-security
+            security.aida.io/data-classification: confidential
+        spec:
+          serviceAccountName: aida-offsite-backup
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          terminationGracePeriodSeconds: 30
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: offsite
+              image: ghcr.io/jesser0103/ai-devsecops:main
+              imagePullPolicy: IfNotPresent
+              command:
+                - /app/.venv/bin/python
+                - -m
+                - security_py.service
+              args:
+                - offsite-backup
+                - --archive-dir
+                - /backups
+                - --scratch-dir
+                - /scratch
+              envFrom:
+                # Separate operator-managed secret containing only offsite S3
+                # coordinates, object-store credentials, and the AES-256 key.
+                # Never mount it with the backup archives or store it on the
+                # backup PVC; the key is never written into encrypted objects.
+                - secretRef:
+                    name: aida-offsite-secrets
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: AWS_EC2_METADATA_DISABLED
+                  value: "true"
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+                  readOnly: true
+                - name: scratch
+                  mountPath: /scratch
+                - name: tmp
+                  mountPath: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: aida-postgres-backups
+                readOnly: true
+            - name: scratch
+              emptyDir:
+                sizeLimit: 512Mi
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi

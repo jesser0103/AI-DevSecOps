@@ -75,6 +75,22 @@ tests:
     values: 1000000000x15
   - series: kubelet_volume_stats_capacity_bytes{namespace="ai-devsecops-dev",persistentvolumeclaim="aida-postgres-backups"}
     values: 5000000000x15
+  - series: kube_cronjob_created{namespace="ai-devsecops-dev",cronjob="aida-offsite-backup"}
+    values: 100x15
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-dev",cronjob="aida-offsite-backup"}
+    values: 550x15
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-restore-drill"}
+    values: 100x15
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-staging",cronjob="aida-restore-drill"}
+    values: 550x15
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-artifact-retention"}
+    values: 100x15
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-staging",cronjob="aida-artifact-retention"}
+    values: 550x15
+  - series: security_artifact_retention_last_run_failed{job="security-api"}
+    values: '0x15'
+  - series: security_artifact_retention_last_failed_deletions{job="security-api"}
+    values: '0x15'
   - series: nginx_ingress_controller_ssl_expire_time_seconds{namespace="ai-devsecops-staging",class="nginx",host="aida-staging.example.com",secret_name="aida-staging-tls"}
     values: 1000000000x15
   alert_rule_test:
@@ -140,6 +156,27 @@ tests:
     exp_alerts: []
   - eval_time: 10m
     alertname: AidaPostgresBackupPvcUsageHigh
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaOffsiteBackupJobFailed
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaOffsiteBackupStale
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaRestoreDrillJobFailed
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaRestoreDrillStale
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaArtifactRetentionJobFailed
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaArtifactRetentionStale
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: AidaArtifactRetentionRunFailed
     exp_alerts: []
   - eval_time: 10m
     alertname: AidaPolicyReportForwarderJobFailed
@@ -655,6 +692,30 @@ tests:
         runbook: postgres-backup-stale
         namespace: ai-devsecops-staging
       exp_annotations: *id005
+- name: newly created CronJob without success history stays quiet until threshold
+  interval: 5m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-postgres-backup"}
+    values: '99900x400'
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-offsite-backup"}
+    values: '99900x400'
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-restore-drill"}
+    values: '99900x400'
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-artifact-retention"}
+    values: '99900x400'
+  alert_rule_test:
+  - eval_time: 28h
+    alertname: AidaPostgresBackupStale
+    exp_alerts: []
+  - eval_time: 28h
+    alertname: AidaOffsiteBackupStale
+    exp_alerts: []
+  - eval_time: 28h
+    alertname: AidaRestoreDrillStale
+    exp_alerts: []
+  - eval_time: 28h
+    alertname: AidaArtifactRetentionStale
+    exp_alerts: []
 - name: backup PVC usage fires
   interval: 1m
   input_series:
@@ -677,6 +738,239 @@ tests:
         description: The aida-postgres-backups PersistentVolumeClaim is more than 85% full for 15 minutes. Check archive retention
           pruning, failed or partial dumps, and PVC capacity; do not delete the only verified backup.
         runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-postgres-backup-pvc-usage-high
+- name: failed offsite backup copy Job fires
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-offsite-backup"}
+    values: 100x20
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-staging",cronjob="aida-offsite-backup"}
+    values: 1000x20
+  - series: kube_job_status_start_time{namespace="ai-devsecops-staging",job_name="aida-offsite-backup-28900000"}
+    values: 2000x20
+  - series: kube_job_failed{namespace="ai-devsecops-staging",job_name="aida-offsite-backup-28900000",condition="true"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaOffsiteBackupJobFailed
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: backups
+        runbook: offsite-backup-job-failed
+        namespace: ai-devsecops-staging
+        job_name: aida-offsite-backup-28900000
+      exp_annotations:
+        summary: An AI-DevSecOps offsite backup copy Job failed.
+        description: The aida-offsite-backup CronJob has a failed Job that started after its last successful verified offsite copy.
+          Inspect bounded Job logs, archive sidecars, encryption-key Secret availability, and offsite object storage; never
+          print keys, credentials, or archive contents.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-offsite-backup-job-failed
+- name: offsite backup copy Job alert clears after a later success
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-dev",cronjob="aida-offsite-backup"}
+    values: 100x20
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-dev",cronjob="aida-offsite-backup"}
+    values: 3000x20
+  - series: kube_job_status_start_time{namespace="ai-devsecops-dev",job_name="aida-offsite-backup-28900001"}
+    values: 2000x20
+  - series: kube_job_failed{namespace="ai-devsecops-dev",job_name="aida-offsite-backup-28900001",condition="true"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaOffsiteBackupJobFailed
+    exp_alerts: []
+- name: stale offsite backup copy fires beyond 27 hours
+  interval: 5m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-dev",cronjob="aida-offsite-backup"}
+    values: 100x400
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-dev",cronjob="aida-offsite-backup"}
+    values: 100x400
+  alert_rule_test:
+  - eval_time: 28h
+    alertname: AidaOffsiteBackupStale
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: backups
+        runbook: offsite-backup-stale
+        namespace: ai-devsecops-dev
+      exp_annotations:
+        summary: No successful AI-DevSecOps offsite backup copy within the backup window.
+        description: The aida-offsite-backup CronJob has not reported a successful verified offsite copy within 27 hours.
+          Verify the CronJob schedule and suspend state, object-store reachability, encryption-key Secret existence, and
+          recent failed Jobs.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-offsite-backup-stale
+- name: stale offsite backup copy fires when never successful
+  interval: 5m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-offsite-backup"}
+    values: 100x400
+  alert_rule_test:
+  - eval_time: 28h
+    alertname: AidaOffsiteBackupStale
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: backups
+        runbook: offsite-backup-stale
+        namespace: ai-devsecops-staging
+      exp_annotations:
+        summary: No successful AI-DevSecOps offsite backup copy within the backup window.
+        description: The aida-offsite-backup CronJob has not reported a successful verified offsite copy within 27 hours.
+          Verify the CronJob schedule and suspend state, object-store reachability, encryption-key Secret existence, and
+          recent failed Jobs.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-offsite-backup-stale
+- name: failed restore drill Job fires
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-restore-drill"}
+    values: 100x20
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-staging",cronjob="aida-restore-drill"}
+    values: 1000x20
+  - series: kube_job_status_start_time{namespace="ai-devsecops-staging",job_name="aida-restore-drill-28900000"}
+    values: 2000x20
+  - series: kube_job_failed{namespace="ai-devsecops-staging",job_name="aida-restore-drill-28900000",condition="true"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaRestoreDrillJobFailed
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: backups
+        runbook: restore-drill-job-failed
+        namespace: ai-devsecops-staging
+        job_name: aida-restore-drill-28900000
+      exp_annotations:
+        summary: An AI-DevSecOps scratch restore drill Job failed.
+        description: The aida-restore-drill CronJob has a failed Job that started after its last successful drill. Inspect
+          bounded Job logs, the latest archive and sidecar, scratch PostgreSQL readiness, and schema or row verification
+          mismatches; never print database URLs or data rows.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-restore-drill-job-failed
+- name: stale restore drill fires beyond 8 days when never successful
+  interval: 5m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-restore-drill"}
+    values: 100x2400
+  alert_rule_test:
+  - eval_time: 193h
+    alertname: AidaRestoreDrillStale
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: backups
+        runbook: restore-drill-stale
+        namespace: ai-devsecops-staging
+      exp_annotations:
+        summary: No successful AI-DevSecOps scratch restore drill within the drill window.
+        description: The aida-restore-drill CronJob has not reported a successful verified restore drill within 8 days
+          (weekly schedule plus 24 hours). Verify the CronJob schedule and suspend state, scratch PostgreSQL health, archive-sidecar
+          verification, and recent failed Jobs.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-restore-drill-stale
+- name: failed artifact retention Job fires
+  interval: 1m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-artifact-retention"}
+    values: 100x20
+  - series: kube_cronjob_status_last_successful_time{namespace="ai-devsecops-staging",cronjob="aida-artifact-retention"}
+    values: 1000x20
+  - series: kube_job_status_start_time{namespace="ai-devsecops-staging",job_name="aida-artifact-retention-28900000"}
+    values: 2000x20
+  - series: kube_job_failed{namespace="ai-devsecops-staging",job_name="aida-artifact-retention-28900000",condition="true"}
+    values: 1x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AidaArtifactRetentionJobFailed
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        component: retention
+        runbook: artifact-retention-job-failed
+        namespace: ai-devsecops-staging
+        job_name: aida-artifact-retention-28900000
+      exp_annotations:
+        summary: An AI-DevSecOps artifact retention Job failed.
+        description: The aida-artifact-retention CronJob has a failed Job that started after its last successful pass.
+          Inspect bounded Job logs, the retention run status, object-store reachability, and database health; keep retention
+          in dry-run until a recent verified backup and restore drill exist.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-artifact-retention-job-failed
+- name: stale artifact retention fires beyond 27 hours when never successful
+  interval: 5m
+  input_series:
+  - series: kube_cronjob_created{namespace="ai-devsecops-staging",cronjob="aida-artifact-retention"}
+    values: 100x400
+  alert_rule_test:
+  - eval_time: 28h
+    alertname: AidaArtifactRetentionStale
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: retention
+        runbook: artifact-retention-stale
+        namespace: ai-devsecops-staging
+      exp_annotations:
+        summary: No successful AI-DevSecOps artifact retention pass within the retention window.
+        description: The aida-artifact-retention CronJob has not reported a successful pass within 27 hours (daily schedule
+          plus 3 hours). Expired artifacts and blobs may accumulate; verify the CronJob schedule and suspend state, tenant
+          filter, database and object-store health, and recent failed Jobs.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-artifact-retention-stale
+- name: latest retention run failure fires from API gauge
+  interval: 1m
+  input_series:
+  - series: security_artifact_retention_last_run_failed{job="security-api"}
+    values: 1x20
+  - series: security_artifact_retention_last_failed_deletions{job="security-api"}
+    values: '0x20'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaArtifactRetentionRunFailed
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: retention
+        runbook: artifact-retention-run-failed
+        job: security-api
+      exp_annotations:
+        summary: The latest recorded AI-DevSecOps artifact retention pass failed.
+        description: The API retention gauges report that the latest completed retention pass failed or recorded failed
+          blob deletions. Inspect bounded Job logs and retention run history; failed blobs keep their rows for retry, and
+          live deletion requires a recent verified backup and restore drill.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-artifact-retention-run-failed
+- name: retention failed blob deletions fire from API gauge
+  interval: 1m
+  input_series:
+  - series: security_artifact_retention_last_run_failed{job="security-api"}
+    values: '0x20'
+  - series: security_artifact_retention_last_failed_deletions{job="security-api"}
+    values: 2x20
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: AidaArtifactRetentionRunFailed
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        component: retention
+        runbook: artifact-retention-run-failed
+        job: security-api
+      exp_annotations:
+        summary: The latest recorded AI-DevSecOps artifact retention pass failed.
+        description: The API retention gauges report that the latest completed retention pass failed or recorded failed
+          blob deletions. Inspect bounded Job logs and retention run history; failed blobs keep their rows for retry, and
+          live deletion requires a recent verified backup and restore drill.
+        runbook_url: https://github.com/jesser0103/AI-DevSecOps/blob/main/docs/phase6-operations.md#runbook-artifact-retention-run-failed
+- name: retention run failure alert clears after a healthy completed pass
+  interval: 1m
+  input_series:
+  - series: security_artifact_retention_last_run_failed{job="security-api"}
+    values: 1x5 0x15
+  - series: security_artifact_retention_last_failed_deletions{job="security-api"}
+    values: '0x20'
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: AidaArtifactRetentionRunFailed
+    exp_alerts: []
 - name: failed PolicyReport forwarder Job fires
   interval: 1m
   input_series:

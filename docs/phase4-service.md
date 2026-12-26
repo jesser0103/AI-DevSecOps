@@ -142,6 +142,12 @@ and retried on the next run. In S3-compatible stores, enable bucket versioning
 and lifecycle rules only after deciding how long deleted objects must remain
 recoverable.
 
+For scheduled dev/staging operation, run history, metrics, the default dry-run
+mode, and live-deletion preconditions, see the opt-in retention component in
+[`phase6-operations.md`](phase6-operations.md#artifact-retention-component).
+The component is absent from every overlay by default; production relies on
+provider-managed storage lifecycle/retention.
+
 ## Repository sources and worker isolation
 
 A repository is registered with exactly one source:
@@ -374,9 +380,14 @@ retained in memory or logs. Rejections return `429` with a `Retry-After`
 header and increment `security_http_rate_limited_total`.
 
 Counters are local to each API process. Deployments with multiple replicas
-should also apply a shared limit at the ingress or service mesh. The limiter
-bounds its key table and drops stale keys, so token churn cannot grow memory
-without limit.
+should also apply a shared limit at the ingress or service mesh. Staging and
+production Ingresses set ingress-nginx edge rate limits that complement, not
+replace, this per-process limiter; the limits are enforced per controller
+instance/client IP, so multi-replica ingress controllers need a shared edge
+limit. Replica sizing and pre-scaling checks are in
+[`phase6-operations.md`](phase6-operations.md#api-scale-edge-protection). The
+limiter bounds its key table and drops stale keys, so token churn cannot grow
+memory without limit.
 
 ## API surface
 
@@ -639,19 +650,32 @@ container.
   `jti` remain valid until expiry, and revocation does not disable the subject's
   other sessions.
 - Rate limit counters are per API process. Multiple replicas need a shared edge
-  limit in addition to the built-in limiter.
+  limit in addition to the built-in limiter; the ingress-nginx annotations are
+  per controller instance/client IP and do not create a global quota or add
+  Redis/stateful infrastructure. Staging/production edge limits, replica
+  guidance, and `/metrics` auth requirements are documented in
+  [`phase6-operations.md`](phase6-operations.md#api-scale-edge-protection).
 - The `process` sandbox is not a security boundary. Use `SANDBOX_BACKEND=docker`
   with a pinned scanner image for untrusted repositories. Submodules are not
   fetched.
 - The scanner image and its SBOM/provenance are built in Phase 5; the worker
   never pulls an image implicitly.
-- Artifact retention is manual and operator-driven. There is no scheduled
-  lifecycle policy, and pruning permanently deletes both the blob and its
-  artifact row. Back up `ARTIFACT_ROOT` or the S3 bucket together with
-  PostgreSQL before pruning.
-- `/metrics` is unauthenticated unless `METRICS_TOKEN` is set. The worker metrics
-  server has no authentication or TLS; keep it on a private interface and put
-  TLS and access control in front of Grafana and Prometheus.
+- Artifact retention from the CLI is manual and operator-driven; an opt-in
+  dev/staging CronJob component defaults to dry-run and requires a verified
+  backup, restore drill, and explicit live-mode approval before deleting. With
+  no component enabled there is no scheduled lifecycle policy, and pruning
+  permanently deletes both the blob and its artifact row. Back up
+  `ARTIFACT_ROOT` or the S3 bucket together with PostgreSQL before pruning and
+  see
+  [`phase6-operations.md`](phase6-operations.md#artifact-retention-component).
+- `/metrics` is unauthenticated unless `METRICS_TOKEN` is set. In the shipped
+  Kubernetes configuration the API `/metrics` endpoint requires the bearer
+  `SECURITY_SERVICE_METRICS_TOKEN` from `aida-service-secrets`, mounted as a
+  read-only Prometheus `credentials_file` (never inline); worker metrics are
+  unauthenticated by design and stay private via `aida-worker-ingress`
+  (`monitoring` namespace only, no Ingress/NodePort/TLS). Keep both on
+  cluster-internal Service DNS and follow the token/scaling guidance in
+  [`phase6-operations.md`](phase6-operations.md#api-scale-edge-protection).
 - Prometheus and Grafana are provided as a local stack, not a managed
   production monitoring service. Prometheus-compatible alert rules, `promtool`
   tests, minimal scrape examples, operator-tunable starting SLI thresholds, and

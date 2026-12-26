@@ -111,7 +111,7 @@ def test_shipped_alert_catalogue_covers_every_required_family() -> None:
         rule["alert"] for group in _rules_document(rules)["groups"] for rule in group["rules"]
     }
     assert alerts == set(validator.OBSERVABILITY_ALERTS)
-    assert len(alerts) == 24
+    assert len(alerts) == 31
 
 
 def test_alert_annotations_are_static_and_contain_no_secret_material() -> None:
@@ -184,6 +184,30 @@ def test_observability_rejects_unsafe_or_incomplete_rules(
     mutate(rules)
     with pytest.raises(validator.ManifestError, match=message):
         validator.validate_observability(rules, scrape, operations)
+
+
+def test_observability_uses_cronjob_creation_time_as_freshness_fallback() -> None:
+    rules, _, _ = _fixture()
+    expected = {
+        "AidaPostgresBackupJobFailed",
+        "AidaPostgresBackupStale",
+        "AidaOffsiteBackupJobFailed",
+        "AidaOffsiteBackupStale",
+        "AidaRestoreDrillJobFailed",
+        "AidaRestoreDrillStale",
+        "AidaArtifactRetentionJobFailed",
+        "AidaArtifactRetentionStale",
+        "AidaPolicyReportForwarderJobFailed",
+        "AidaPolicyReportForwarderStale",
+    }
+    fallback_rules = set()
+    for group in _rules_document(rules)["groups"]:
+        for rule in group["rules"]:
+            expression = rule.get("expr", "")
+            assert "0 * kube_cronjob_created" not in expression
+            if "kube_cronjob_created" in expression:
+                fallback_rules.add(rule["alert"])
+    assert fallback_rules == expected
 
 
 def test_observability_rejects_raw_report_reference_in_expression() -> None:

@@ -83,8 +83,16 @@ PUBLIC_ANY = ipaddress.IPv4Network("0.0.0.0/0")
 MIN_PRIVATE_PREFIX = 24
 PUBLIC_ALLOWED_PORTS = frozenset({22, 443})
 PRIVATE_ALLOWED_PORTS = frozenset({5432, 443})
-IN_CLUSTER_NAME_PREFIXES = ("aida-postgres", "aida-object-store")
-IN_CLUSTER_COMPONENTS = frozenset({"database", "backup"})
+IN_CLUSTER_NAME_PREFIXES = (
+    "aida-postgres",
+    "aida-object-store",
+    "aida-offsite-backup",
+    "aida-restore-drill",
+    "aida-restore-scratch",
+    "aida-artifact-retention",
+)
+IN_CLUSTER_COMPONENTS = frozenset({"database", "backup", "restore", "retention", "offsite"})
+IN_CLUSTER_PART_OF = frozenset({"ai-devsecops-backup", "ai-devsecops-data"})
 IN_CLUSTER_IMAGE_MARKERS = ("postgres", "versitygw", "minio")
 MAX_FAILURE_DETAILS = 100
 CHECKS = ("ingress", "external_secrets", "in_cluster_data", "network_egress")
@@ -412,15 +420,24 @@ def _check_in_cluster_data(documents: Sequence[Document], failures: list[Failure
         labels = labels if isinstance(labels, dict) else {}
         reasons: list[str] = []
         if any(name_lower.startswith(prefix) for prefix in IN_CLUSTER_NAME_PREFIXES):
-            reasons.append("resource name belongs to an in-cluster data/backup component")
+            reasons.append(
+                "resource name belongs to an in-cluster "
+                "data/backup/offsite/restore/retention component"
+            )
         app_name = labels.get("app.kubernetes.io/name")
         if isinstance(app_name, str) and any(
             app_name.lower().startswith(prefix) for prefix in IN_CLUSTER_NAME_PREFIXES
         ):
-            reasons.append("app.kubernetes.io/name labels an in-cluster data/backup component")
+            reasons.append(
+                "app.kubernetes.io/name labels an in-cluster "
+                "data/backup/offsite/restore/retention component"
+            )
         component = labels.get("app.kubernetes.io/component")
         if isinstance(component, str) and component.lower() in IN_CLUSTER_COMPONENTS:
             reasons.append(f"component label {component!r} is not allowed in production")
+        part_of = labels.get("app.kubernetes.io/part-of")
+        if isinstance(part_of, str) and part_of.lower() in IN_CLUSTER_PART_OF:
+            reasons.append(f"part-of label {part_of!r} is not allowed in production")
         pod_spec = workload_pod_spec(document)
         if isinstance(pod_spec, dict):
             for container, _ in containers(pod_spec):

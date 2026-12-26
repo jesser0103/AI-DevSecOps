@@ -761,3 +761,572 @@ def test_production_rejects_unexpected_external_secret() -> None:
     documents[1].value["metadata"]["name"] = "aida-unexpected"
     with pytest.raises(validator.ManifestError, match="must be named aida-service-secrets"):
         validator.validate_secrets(documents, "production")
+
+
+COMPONENT_ROOT = REPO / "deploy" / "kubernetes" / "components"
+OVERLAY_ROOT = REPO / "deploy" / "kubernetes" / "overlays"
+COMPONENT_FILES = {
+    "offsite-backup": (
+        "serviceaccount.yaml",
+        "networkpolicy.yaml",
+        "cronjob.yaml",
+    ),
+    "restore-drill": (
+        "serviceaccount.yaml",
+        "networkpolicy.yaml",
+        "scratch-postgres.yaml",
+        "cronjob.yaml",
+    ),
+    "artifact-retention": (
+        "serviceaccount.yaml",
+        "cronjob.yaml",
+    ),
+}
+
+
+def _component_docs(name: str) -> list[validator.Document]:
+    documents: list[validator.Document] = []
+    for filename in COMPONENT_FILES[name]:
+        documents.extend(_load_documents(COMPONENT_ROOT / name / filename))
+    return documents
+
+
+def _doc_by_kind(documents: list[validator.Document], kind: str, name: str) -> dict[str, Any]:
+    return _document(documents, kind, name)
+
+
+def _ingress_documents(environment: str) -> list[validator.Document]:
+    return _load_documents(OVERLAY_ROOT / environment / "ingress.yaml")
+
+
+def _ingress_annotations(documents: list[validator.Document]) -> dict[str, Any]:
+    ingress = _document(documents, "Ingress", "aida-api")
+    return ingress["metadata"]["annotations"]
+
+
+def _delete_ingress_annotation(key: str) -> Mutator:
+    def mutate(documents: list[validator.Document]) -> None:
+        _ingress_annotations(documents).pop(key, None)
+
+    return mutate
+
+
+def _set_ingress_annotation(key: str, value: Any) -> Mutator:
+    def mutate(documents: list[validator.Document]) -> None:
+        _ingress_annotations(documents)[key] = value
+
+    return mutate
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_ingress_rate_limit_annotations_satisfy_contract(environment: str) -> None:
+    validator.validate_ingress(_ingress_documents(environment), environment)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        (
+            "nginx.ingress.kubernetes.io/limit-rps",
+            "1001",
+            "limit-rps must be a bounded positive integer \\(1-1000\\)",
+        ),
+        (
+            "nginx.ingress.kubernetes.io/limit-rps",
+            "0",
+            "limit-rps must be a bounded positive integer \\(1-1000\\)",
+        ),
+        (
+            "nginx.ingress.kubernetes.io/limit-rps",
+            "-5",
+            "limit-rps must be a bounded positive integer \\(1-1000\\)",
+        ),
+        (
+            "nginx.ingress.kubernetes.io/limit-rps",
+            "unlimited",
+            "limit-rps must be a bounded positive integer \\(1-1000\\)",
+        ),
+        (
+            "nginx.ingress.kubernetes.io/limit-burst-multiplier",
+            "21",
+            "limit-burst-multiplier must be a bounded positive integer \\(1-20\\)",
+        ),
+        (
+            "nginx.ingress.kubernetes.io/limit-burst-multiplier",
+            "0",
+            "limit-burst-multiplier must be a bounded positive integer \\(1-20\\)",
+        ),
+        (
+            "nginx.ingress.kubernetes.io/limit-connections",
+            "1001",
+            "limit-connections must be a bounded positive integer \\(1-1000\\)",
+        ),
+        (
+            "nginx.ingress.kubernetes.io/limit-connections",
+            "0",
+            "limit-connections must be a bounded positive integer \\(1-1000\\)",
+        ),
+        (
+            "nginx.ingress.kubernetes.io/limit-whitelist",
+            "10.0.0.0/8",
+            "limit-whitelist",
+        ),
+    ],
+)
+def test_ingress_rejects_missing_or_unbounded_rate_limits(
+    key: str, value: Any, message: str
+) -> None:
+    documents = _ingress_documents("staging")
+    _set_ingress_annotation(key, value)(documents)
+    with pytest.raises(validator.ManifestError, match=message):
+        validator.validate_ingress(documents, "staging")
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "nginx.ingress.kubernetes.io/limit-req-status-code",
+        "nginx.ingress.kubernetes.io/limit-conn-status-code",
+    ],
+)
+def test_ingress_rejects_ignored_status_code_annotations(key: str) -> None:
+    documents = _ingress_documents("staging")
+    _set_ingress_annotation(key, "429")(documents)
+    with pytest.raises(
+        validator.ManifestError,
+        match="is ignored by ingress-nginx; configure the controller ConfigMap",
+    ):
+        validator.validate_ingress(documents, "staging")
+
+
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [
+        (
+            "nginx.ingress.kubernetes.io/limit-rps",
+            "limit-rps must be a bounded positive integer \\(1-1000\\)",
+        ),
+        (
+            "nginx.ingress.kubernetes.io/limit-burst-multiplier",
+            "limit-burst-multiplier must be a bounded positive integer \\(1-20\\)",
+        ),
+        (
+            "nginx.ingress.kubernetes.io/limit-connections",
+            "limit-connections must be a bounded positive integer \\(1-1000\\)",
+        ),
+    ],
+)
+def test_ingress_rejects_missing_rate_limit_annotations(key: str, message: str) -> None:
+    documents = _ingress_documents("production")
+    _delete_ingress_annotation(key)(documents)
+    with pytest.raises(validator.ManifestError, match=message):
+        validator.validate_ingress(documents, "production")
+
+
+def _backup_documents() -> list[validator.Document]:
+    return [
+        *_load_documents(COMPONENT_ROOT / "postgres" / "postgres-backup-cronjob.yaml"),
+        *_load_documents(COMPONENT_ROOT / "postgres" / "postgres-backup-pvc.yaml"),
+    ]
+
+
+def _backup_script(documents: list[validator.Document]) -> str:
+    container = _document(documents, "CronJob", "aida-postgres-backup")["spec"]["jobTemplate"][
+        "spec"
+    ]["template"]["spec"]["containers"][0]
+    command = container["command"]
+    assert command[0] == "/bin/sh" and command[1] == "-c"
+    assert isinstance(command[2], str)
+    return command[2]
+
+
+def _replace_backup_script(old: str, new: str) -> Mutator:
+    def mutate(documents: list[validator.Document]) -> None:
+        container = _document(documents, "CronJob", "aida-postgres-backup")["spec"]["jobTemplate"][
+            "spec"
+        ]["template"]["spec"]["containers"][0]
+        script = _backup_script(documents)
+        assert old in script
+        container["command"][2] = script.replace(old, new)
+
+    return mutate
+
+
+@pytest.mark.parametrize("environment", ["dev", "staging"])
+def test_postgres_backup_writes_verifies_and_prunes_sidecars(environment: str) -> None:
+    validator.validate_backups(_backup_documents(), environment)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _replace_backup_script("sha256sum -c", "sha256sum"),
+        _replace_backup_script("aida-*.dump.sha256", "aida-*.sha256"),
+        _replace_backup_script('sha256sum "aida-${timestamp}.dump"', "true"),
+    ],
+)
+def test_backup_rejects_missing_checksum_sidecar_contract(mutate: Mutator) -> None:
+    documents = _backup_documents()
+    mutate(documents)
+    with pytest.raises(
+        validator.ManifestError,
+        match="must write, verify, and prune .sha256 sidecars",
+    ):
+        validator.validate_backups(documents, "staging")
+
+
+def test_backup_rejects_leaving_partial_archive_on_failure() -> None:
+    documents = _backup_documents()
+    _replace_backup_script('rm -f "$file" "${file}.sha256"', "true")(documents)
+    with pytest.raises(
+        validator.ManifestError,
+        match="must remove partial archives on failure",
+    ):
+        validator.validate_backups(documents, "staging")
+
+
+def test_opt_in_components_satisfy_contracts() -> None:
+    validator.validate_opt_in_components(REPO / "deploy" / "kubernetes")
+    validator.validate_offsite_backup_component(_component_docs("offsite-backup"))
+    validator.validate_restore_drill_component(_component_docs("restore-drill"))
+    validator.validate_artifact_retention_component(_component_docs("artifact-retention"))
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-offsite-backup")["spec"][
+                "jobTemplate"
+            ]["spec"]["template"]["spec"]["containers"][0].update(
+                {"envFrom": [{"configMapRef": {"name": "aida-offsite-secrets"}}]}
+            ),
+            "envFrom must reference only Secret aida-offsite-secrets",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "NetworkPolicy", "aida-offsite-backup-egress")["spec"][
+                "egress"
+            ][2]["to"][0]["ipBlock"]["except"].remove("10.0.0.0/8"),
+            "public HTTPS rule must exclude 10.0.0.0/8",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "NetworkPolicy", "aida-offsite-backup-egress")["spec"][
+                "egress"
+            ].append(
+                {
+                    "to": [{"ipBlock": {"cidr": "1.1.1.1/32"}}],
+                    "ports": [{"protocol": "TCP", "port": 443}],
+                }
+            ),
+            "exactly DNS, object-store, and public HTTPS rules",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-offsite-backup")["spec"][
+                "jobTemplate"
+            ]["spec"]["template"]["spec"]["volumes"][0]["persistentVolumeClaim"].update(
+                {"readOnly": False}
+            ),
+            "must mount PVC aida-postgres-backups read-only",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-offsite-backup")["spec"][
+                "jobTemplate"
+            ]["spec"]["template"]["spec"]["volumes"][1]["emptyDir"].pop("sizeLimit"),
+            "bounded sizeLimit",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-offsite-backup")["spec"][
+                "jobTemplate"
+            ]["spec"]["template"]["metadata"]["labels"].update(
+                {"app.kubernetes.io/part-of": "ai-devsecops"}
+            ),
+            "keep the offsite Job out of aida-app-egress",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-offsite-backup")["spec"][
+                "jobTemplate"
+            ]["spec"]["template"]["spec"]["containers"][0].update(
+                {"args": ["offsite-backup", "--archive-dir", "/tmp"]}
+            ),
+            "must run the module offsite-backup",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-offsite-backup")["spec"][
+                "jobTemplate"
+            ]["spec"]["template"]["spec"]["containers"][0]["env"].append(
+                {"name": "OFFSITE_BACKUP_ENCRYPTION_KEY", "value": "not-a-secret"}
+            ),
+            "env may contain only HOME and AWS_EC2_METADATA_DISABLED",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-offsite-backup")["metadata"][
+                "annotations"
+            ].update({"argocd.argoproj.io/sync-wave": "2"}),
+            "must be applied in wave 1",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-offsite-backup")["spec"].update(
+                {"concurrencyPolicy": "Allow"}
+            ),
+            "concurrencyPolicy Forbid",
+        ),
+    ],
+)
+def test_offsite_component_rejects_unsafe_changes(mutate: Mutator, message: str) -> None:
+    documents = _component_docs("offsite-backup")
+    mutate(documents)
+    with pytest.raises(validator.ManifestError, match=message):
+        validator.validate_offsite_backup_component(documents)
+
+
+def _replace_restore_script(old: str, new: str) -> Mutator:
+    def mutate(documents: list[validator.Document]) -> None:
+        container = _doc_by_kind(documents, "CronJob", "aida-restore-drill")["spec"]["jobTemplate"][
+            "spec"
+        ]["template"]["spec"]["containers"][0]
+        script = container["args"][0]
+        assert isinstance(script, str) and old in script
+        container["args"][0] = script.replace(old, new)
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (
+            lambda docs: _doc_by_kind(docs, "NetworkPolicy", "aida-restore-drill-egress")["spec"][
+                "egress"
+            ].append(
+                {
+                    "to": [
+                        {
+                            "podSelector": {
+                                "matchLabels": {"app.kubernetes.io/name": "aida-postgres"}
+                            }
+                        }
+                    ],
+                    "ports": [{"protocol": "TCP", "port": 5432}],
+                }
+            ),
+            "drill egress must allow only DNS and the scratch PostgreSQL Service",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "NetworkPolicy", "aida-restore-scratch-ingress")[
+                "spec"
+            ]["ingress"][0].update({"from": [{"podSelector": {}}]}),
+            "only aida-restore-drill pods may reach the scratch PostgreSQL Service",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "Deployment", "aida-restore-scratch")["spec"][
+                "template"
+            ]["spec"]["containers"][0].update({"image": "postgres:16-alpine"}),
+            "scratch PostgreSQL image must be digest-pinned",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "Deployment", "aida-restore-scratch")["spec"][
+                "template"
+            ]["spec"]["containers"][0]["env"][1].update({"value": "plaintext"}),
+            "POSTGRES_PASSWORD must come from Secret aida-restore-drill-secrets",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "Deployment", "aida-restore-scratch")["spec"][
+                "template"
+            ]["spec"]["volumes"][0]["emptyDir"].pop("sizeLimit"),
+            "bounded sizeLimit",
+        ),
+        (
+            _replace_restore_script(
+                "exec security-admin restore-drill",
+                "exec env aida-postgres=1 security-admin restore-drill",
+            ),
+            "never target the live database",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-restore-drill")["spec"]["jobTemplate"][
+                "spec"
+            ]["template"]["spec"]["containers"][0]["env"][0].update(
+                {
+                    "valueFrom": {
+                        "secretKeyRef": {
+                            "name": "aida-service-secrets",
+                            "key": "WRONG_KEY",
+                        }
+                    }
+                }
+            ),
+            "SECURITY_SERVICE_DATABASE_URL must come from Secret aida-service-secrets",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-restore-drill")["spec"]["jobTemplate"][
+                "spec"
+            ]["template"]["spec"]["volumes"][0]["persistentVolumeClaim"].update(
+                {"readOnly": False}
+            ),
+            "must mount PVC aida-postgres-backups read-only",
+        ),
+    ],
+)
+def test_restore_component_rejects_unsafe_changes(mutate: Mutator, message: str) -> None:
+    documents = _component_docs("restore-drill")
+    mutate(documents)
+    with pytest.raises(validator.ManifestError, match=message):
+        validator.validate_restore_drill_component(documents)
+
+
+def _retention_args(documents: list[validator.Document]) -> list[str]:
+    container = _doc_by_kind(documents, "CronJob", "aida-artifact-retention")["spec"][
+        "jobTemplate"
+    ]["spec"]["template"]["spec"]["containers"][0]
+    args = container["args"]
+    assert isinstance(args, list)
+    return args
+
+
+def _set_retention_args(args: list[str]) -> Mutator:
+    def mutate(documents: list[validator.Document]) -> None:
+        container = _doc_by_kind(documents, "CronJob", "aida-artifact-retention")["spec"][
+            "jobTemplate"
+        ]["spec"]["template"]["spec"]["containers"][0]
+        container["args"] = args
+
+    return mutate
+
+
+def _enable_retention_live(approved: bool = True) -> Mutator:
+    def mutate(documents: list[validator.Document]) -> None:
+        cronjob = _doc_by_kind(documents, "CronJob", "aida-artifact-retention")
+        annotations = cronjob["metadata"]["annotations"]
+        annotations["security.aida.io/retention-mode"] = "live"
+        if approved:
+            annotations["security.aida.io/retention-live-delete"] = "approved"
+        container = cronjob["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]
+        container["args"] = [arg for arg in container["args"] if arg != "--dry-run"]
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (
+            _set_retention_args(
+                ["prune-artifacts", "--retention-days", "30", "--batch-size", "200"]
+            ),
+            "retention-mode dry-run requires the --dry-run flag",
+        ),
+        (
+            _enable_retention_live(approved=False),
+            "live retention requires security.aida.io/retention-live-delete: approved",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-artifact-retention")["metadata"][
+                "annotations"
+            ].pop("security.aida.io/retention-mode"),
+            "retention-mode must be dry-run or live",
+        ),
+        (
+            _set_retention_args(
+                ["prune-artifacts", "--retention-days", "30", "--batch-size", "1001", "--dry-run"]
+            ),
+            "requires --batch-size between 1 and 1000",
+        ),
+        (
+            _set_retention_args(
+                ["prune-artifacts", "--retention-days", "0", "--batch-size", "200", "--dry-run"]
+            ),
+            "requires --retention-days between 1 and 3650",
+        ),
+        (
+            _set_retention_args(
+                [
+                    "prune-artifacts",
+                    "--retention-days",
+                    "30",
+                    "--tenant",
+                    "Bad Tenant",
+                    "--batch-size",
+                    "200",
+                    "--dry-run",
+                ]
+            ),
+            "tenant filter must be a bounded lowercase slug",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-artifact-retention")["spec"][
+                "jobTemplate"
+            ]["spec"]["template"]["spec"]["volumes"].append(
+                {"name": "backups", "persistentVolumeClaim": {"claimName": "aida-postgres-backups"}}
+            ),
+            "must not mount the backup PVC",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-artifact-retention")["spec"][
+                "jobTemplate"
+            ]["spec"]["template"]["metadata"]["labels"].update(
+                {"app.kubernetes.io/part-of": "ai-devsecops-backup"}
+            ),
+            "pod labels must use aida-artifact-retention retention under ai-devsecops",
+        ),
+        (
+            lambda docs: _doc_by_kind(docs, "CronJob", "aida-artifact-retention")["spec"][
+                "jobTemplate"
+            ]["spec"]["template"]["spec"]["containers"][0].update(
+                {
+                    "envFrom": [
+                        {"configMapRef": {"name": "aida-service-config"}},
+                        {"secretRef": {"name": "aida-offsite-secrets"}},
+                    ]
+                }
+            ),
+            (
+                "envFrom must reference only ConfigMap aida-service-config and Secret "
+                "aida-service-secrets"
+            ),
+        ),
+    ],
+)
+def test_retention_component_rejects_unsafe_changes(mutate: Mutator, message: str) -> None:
+    documents = _component_docs("artifact-retention")
+    mutate(documents)
+    with pytest.raises(validator.ManifestError, match=message):
+        validator.validate_artifact_retention_component(documents)
+
+
+def test_retention_component_accepts_reviewed_live_mode_and_tenant_filter() -> None:
+    documents = _component_docs("artifact-retention")
+    _enable_retention_live(approved=True)(documents)
+    _set_retention_args(
+        [
+            "prune-artifacts",
+            "--retention-days",
+            "45",
+            "--tenant",
+            "acme",
+            "--batch-size",
+            "200",
+        ]
+    )(documents)
+    validator.validate_artifact_retention_component(documents)
+
+
+@pytest.mark.parametrize("environment", ["dev", "staging", "production"])
+def test_default_overlays_do_not_include_opt_in_components(environment: str) -> None:
+    kustomization = yaml.safe_load(
+        (OVERLAY_ROOT / environment / "kustomization.yaml").read_text(encoding="utf-8")
+    )
+    components = kustomization.get("components", [])
+    assert isinstance(components, list)
+    for name in ("offsite-backup", "restore-drill", "artifact-retention"):
+        assert not any(name in str(entry) for entry in components)
+
+
+def test_production_rejects_every_opt_in_component_resource() -> None:
+    for name in ("offsite-backup", "restore-drill", "artifact-retention"):
+        for filename in COMPONENT_FILES[name]:
+            for document in _load_documents(COMPONENT_ROOT / name / filename):
+                with pytest.raises(
+                    validator.ManifestError,
+                    match="production: .* is not allowed",
+                ):
+                    validator.validate_production_exclusions([document])

@@ -15,7 +15,8 @@ and verification commands are in
 |---|---|---|
 | Kubernetes base | `deploy/kubernetes/base` | API, worker, migration Job, Services, hardened pod settings, and default-deny network policies |
 | Environment overlays | `deploy/kubernetes/overlays/{dev,staging,production}` | Namespace, replica count, ingress, sizing, topology spread, and environment configuration |
-| In-cluster data | `deploy/kubernetes/components/postgres`, `object-store` | Development and staging PostgreSQL (with nightly backups) and S3-compatible artifact storage |
+| In-cluster data | `deploy/kubernetes/components/postgres`, `object-store` | Development and staging PostgreSQL (with nightly backups and `.sha256` sidecars) and S3-compatible artifact storage |
+| Opt-in backup/DR/retention | `deploy/kubernetes/components/{offsite-backup,restore-drill,artifact-retention}` | Disabled by default dev/staging components (offsite encrypted copy, scratch restore drill, dry-run artifact retention); rejected in production |
 | Managed secrets | `deploy/kubernetes/components/external-secrets` | Production `ExternalSecret` wired to the cluster's managed `ClusterSecretStore` |
 | Argo CD | `deploy/argocd` | AppProject and Applications with automated non-production sync |
 | Kyverno | `deploy/kyverno` | CEL policies for image provenance, digest pinning, pod security, and workload baseline; audit and enforce overlays |
@@ -30,10 +31,17 @@ single-replica S3-compatible object store. The object store is
 [VersityGW](https://github.com/versity/versitygw) with a POSIX backend; it gives
 the API and worker shared artifact storage without a ReadWriteMany volume.
 Development and staging also ship a nightly PostgreSQL backup CronJob that
-writes verified custom-format dumps to a dedicated PVC. Production has no
-in-cluster database, object store, or backup CronJob: it expects a managed
-PostgreSQL endpoint and an S3-compatible bucket, credentials from a managed
-secret store, and provider-managed database backups.
+writes verified custom-format dumps with `.sha256` sidecars to a dedicated PVC.
+Production has no in-cluster database, object store, backup CronJob, or
+optional DR/retention component: it expects a managed PostgreSQL endpoint and
+an S3-compatible bucket, credentials from a managed secret store,
+provider-managed database backups/PITR, provider offsite copies, and
+provider-managed storage lifecycle/retention. The opt-in
+`offsite-backup`, `restore-drill`, and `artifact-retention` components are not
+included in any overlay by default and are rejected by the production preflight
+and overlay validator. See
+[`phase6-operations.md`](phase6-operations.md#backup-offsite-copy) for their
+contracts and prerequisites.
 
 MinIO was the original staging choice, but its public images now require
 registry authentication. VersityGW is a maintained, S3-compatible drop-in for
@@ -91,19 +99,37 @@ A cluster running Kubernetes 1.31 or newer needs:
    `ImageValidatingPolicy`.
 3. An ingress controller. The manifests assume the `ingress-nginx` namespace
    and a TLS secret per environment. The Ingresses force HTTPS redirects,
-   enable HSTS with a one-year max-age, bound body size and proxy timeouts, and
-   pin the `nginx` IngressClass. Configure the controller itself to offer TLS
-   1.2 and 1.3 only; the TLS certificate/secret lifecycle remains an operator
-   prerequisite.
+   enable HSTS with a one-year max-age (production also includes subdomains),
+   bound body size and proxy timeouts, apply conservative per-client
+   ingress-nginx rate/connection limits (staging `limit-rps: 10`,
+   `limit-connections: 20`; production `limit-rps: 20`, `limit-connections: 40`,
+   burst multiplier `3`), and pin the `nginx` IngressClass. Set the
+   ingress-nginx controller ConfigMap `limit-req-status-code: "429"` and
+   `limit-conn-status-code: "429"` so throttled responses return `429` instead
+   of the controller default `503`; those are controller-global settings, not
+   Ingress annotations. These edge limits complement, not replace, the
+   per-process API limiter and are per controller instance/client IP, so
+   multi-replica ingress controllers need a shared edge limit;
+   `limit-whitelist` and ignored status-code annotations are rejected by the
+   manifest validator. Configure the controller itself to offer TLS 1.2 and 1.3
+   only; the TLS certificate/secret lifecycle and tuning/scale prerequisites
+   remain operator-owned (see
+   [`phase6-operations.md`](phase6-operations.md#api-scale-edge-protection)).
 4. A default StorageClass for the development/staging PostgreSQL, object
    store, and backup PVCs.
 5. A Prometheus-compatible scraper in the `monitoring` namespace if you want the
-   policy-allowed metrics scrape path. API metrics require the generated
-   `SECURITY_SERVICE_METRICS_TOKEN`. Minimal scrape examples and alert rules for
-   API, worker, and the prerequisite controllers are in
+   policy-allowed metrics scrape path. API `/metrics` requires the generated
+   `SECURITY_SERVICE_METRICS_TOKEN` bearer token mounted as a read-only
+   Prometheus `credentials_file`; worker metrics stay unauthenticated and are
+   restricted by `aida-worker-ingress` to namespace `monitoring` on TCP 9101
+   (no Ingress/NodePort/LoadBalancer). Minimal scrape examples and alert rules
+   for API, worker, and the prerequisite controllers are in
    [`deploy/observability/README.md`](../deploy/observability/README.md); every
    alert links to a runbook in
-   [`phase6-operations.md`](phase6-operations.md#alert-runbooks).
+   [`phase6-operations.md`](phase6-operations.md#alert-runbooks). Replica
+   guidance and pre-scaling checks (database connection budget, edge limits,
+   metrics auth) are in
+   [`phase6-operations.md`](phase6-operations.md#api-scale-edge-protection).
 6. For production, External Secrets Operator (with the
    `external-secrets.io/v1` CRDs) and a `ClusterSecretStore` named `aida-secrets`
    backed by the organization's managed secret store.
@@ -220,9 +246,13 @@ Development and staging include a backup CronJob and PVC in
 
 - `aida-postgres-backup` runs nightly at `02:17 UTC` with
   `concurrencyPolicy: Forbid`, a bounded deadline, and `backoffLimit: 2`;
-- it runs `pg_dump -Fc`, verifies the archive with `pg_restore --list`, and
-  writes to `/backups` on the `aida-postgres-backups` ReadWriteOnce PVC;
-- archives older than `BACKUP_RETENTION_DAYS` (default `7`) are pruned;
+- it runs `pg_dump -Fc`, verifies the archive with `pg_restore --list`, writes
+  to `/backups` on the `aida-postgres-backups` ReadWriteOnce PVC, writes a
+  one-line `aida-<timestamp>.dump.sha256` sidecar, and verifies it with
+  `sha256sum -c`; a partial dump and sidecar are removed if the run fails
+  before verification;
+- expired `.dump` archives and their `.sha256` sidecars older than
+  `BACKUP_RETENTION_DAYS` (default `7`) are pruned;
 - the pod runs as UID/GID `999` with a read-only root filesystem, dropped
   capabilities, no service-account token, and reads the database password from
   `aida-postgres-secrets`;
@@ -252,10 +282,27 @@ Restore procedure (test it before relying on the backup):
 4. Restart the API/worker deployments and verify `/readyz` plus a known
    finding or scan record.
 
-Production does not ship the CronJob or PVC. Use the managed PostgreSQL
-provider's automated backups and point-in-time recovery, document the RPO/RTO,
-and run a restore drill before production acceptance. The overlay validator
-fails if either in-cluster backup resource appears in production.
+Prefer the opt-in scratch restore drill for repeatable verification instead of
+restoring into the live database: the scratch PostgreSQL Deployment/Service and
+weekly CronJob restore the newest verified archive into an ephemeral database,
+check the Alembic revision and representative rows, report RPO/RTO, and never
+target the live database. Trigger a diagnostic drill Job through the CronJob
+only after enabling `components/restore-drill` in a dev/staging overlay and
+creating `aida-restore-drill-secrets`; do not point it at a live database. See
+[`phase6-operations.md`](phase6-operations.md#scratch-restore-drills). Pair it
+with the opt-in encrypted offsite copy component
+([`phase6-operations.md`](phase6-operations.md#backup-offsite-copy)) and
+dry-run-default retention component
+([`phase6-operations.md`](phase6-operations.md#artifact-retention-component))
+only after reviewing their prerequisites.
+
+Production does not ship the CronJob, PVC, or optional DR/retention components.
+Use the managed PostgreSQL provider's automated backups and point-in-time
+recovery, provider offsite copy/key custody, document and approve RPO/RTO, and
+run a provider restore drill before production acceptance. The overlay validator
+and `scripts/check_production_readiness.py` fail if any in-cluster backup,
+offsite-copy, restore-drill/scratch, or artifact-retention resource appears in
+production.
 
 ## Deploy with Argo CD
 
@@ -538,11 +585,24 @@ Code-scanning alerts are triaged with these rules:
   `emptyDir` with size limits. The worker can clone repositories over the
   allowed egress paths.
 - Development and staging run the nightly PostgreSQL backup CronJob described
-  above. It is on-cluster storage only: copy archives offsite, protect volume
-  encryption, and test restores before treating staging as recoverable. The
+  above. It writes verified archives and matching `.sha256` sidecars on a
+  cluster PVC; the opt-in `offsite-backup`, `restore-drill`, and
+  `artifact-retention` components are not included by default and require
+  operator-provisioned secrets, a separate offsite bucket/key, and approved
+  RPO/RTO and retention policy (see
+  [`phase6-operations.md`](phase6-operations.md#backup-offsite-copy)). The
   object-store bucket initializer only creates the bucket; it does not
-  configure lifecycle, replication, or backups. Production relies on managed
-  provider backups and PITR.
+  configure versioning, lifecycle, replication, or backups. Production relies
+  on managed provider backups, PITR, offsite copies, and lifecycle retention.
+- Staging/production ingress-nginx limits and the per-process API limiter are
+  enforced per controller instance or process, not as one global quota;
+  multi-replica ingress controllers or API deployments need a shared edge
+  limit, and production remains manual-sync. API `/metrics` requires the
+  bearer token via a read-only Prometheus `credentials_file`; worker metrics
+  stay private to `monitoring` through `aida-worker-ingress`. Recheck
+  metrics authorization and PostgreSQL connection headroom before scaling;
+  see
+  [`phase6-operations.md`](phase6-operations.md#api-scale-edge-protection).
 - Rotate the JWT secret, database password, and object-store credentials
   through the managed secret store (production) or by rerunning the bootstrap
   script with `AIDA_FORCE=1` during a maintenance window (development/staging),
