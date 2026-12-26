@@ -1,0 +1,143 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aida-restore-scratch
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+  labels:
+    app.kubernetes.io/name: aida-restore-scratch
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: ai-devsecops-backup
+    app.kubernetes.io/managed-by: kustomize
+    security.aida.io/owner: platform-security
+    security.aida.io/data-classification: confidential
+spec:
+  # Single ephemeral scratch server backed only by emptyDir. It holds no live
+  # data and is recreated on restart; only restore-drill pods may reach it.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aida-restore-scratch
+      app.kubernetes.io/instance: aida
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aida-restore-scratch
+        app.kubernetes.io/instance: aida
+        app.kubernetes.io/component: backup
+        app.kubernetes.io/part-of: ai-devsecops-backup
+        app.kubernetes.io/managed-by: kustomize
+        security.aida.io/owner: platform-security
+        security.aida.io/data-classification: confidential
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: scratch-postgres
+          image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: aida-restore-drill-secrets
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: aida-restore-drill-secrets
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              value: postgres
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+              protocol: TCP
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d postgres
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d postgres
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aida-restore-scratch
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+  labels:
+    app.kubernetes.io/name: aida-restore-scratch
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: ai-devsecops-backup
+    app.kubernetes.io/managed-by: kustomize
+    security.aida.io/owner: platform-security
+    security.aida.io/data-classification: confidential
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: aida-restore-scratch
+    app.kubernetes.io/instance: aida
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+      protocol: TCP

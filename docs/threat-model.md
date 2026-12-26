@@ -120,7 +120,7 @@ API / worker pods ──► PostgreSQL + S3 ◄── PolicyReport forwarder
 | T15 | Tenant data crosses authorization boundaries | JWT/OIDC auth, tenant-scoped roles (`developer < reviewer < security_engineer < administrator`), RBAC on every route, last-administrator protection, CSRF-protected dashboard forms. | Misconfigured OIDC claims or stolen bearer tokens remain a risk; keep token lifetimes short. |
 | T16 | Scan jobs are lost, duplicated, or stuck | PostgreSQL queue with `FOR UPDATE SKIP LOCKED`, idempotency keys, visibility timeout and retry bounds, cooperative cancellation, worker restart recovery, pinned PostgreSQL in production. | Long external scans can still exceed configured timeouts. |
 | T17 | Runtime credentials leak from the cluster | Production uses External Secrets Operator with a managed `ClusterSecretStore`; no plaintext Secret manifests; dev/staging bootstrap script is idempotent; containers run non-root with read-only root, dropped capabilities, no service-account token automount. | Cluster or secret-manager admin compromise remains privileged; rotate and scope credentials. |
-| T18 | Database or artifact loss/corruption | PostgreSQL internal-only and NetworkPolicy-restricted; dev/staging nightly `pg_dump` CronJob writes verified custom-format archives to a dedicated PVC with bounded retention; production uses managed PostgreSQL/S3 with provider backups, TLS, and private egress. | Staging backups are on-cluster, not offsite or PITR; test restores and add offsite copies before relying on staging for recovery. |
+| T18 | Database or artifact loss/corruption | PostgreSQL internal-only and NetworkPolicy-restricted; dev/staging nightly `pg_dump` CronJob writes `pg_restore --list`-verified custom-format archives and `sha256sum`-verified `.sha256` sidecars to a dedicated PVC with bounded retention; opt-in dev/staging offsite component encrypts AES-256-GCM with a separate operator key, verifies `.sha256`, downloads and re-verifies ciphertext/plaintext and size, and a scratch restore drill verifies the Alembic head and representative rows in an ephemeral database without touching live data; opt-in retention component defaults to dry-run with run history, advisory lock, and explicit live-delete approval; production uses managed PostgreSQL/S3 with provider backups, PITR, offsite copies, and lifecycle retention. | Offsite copy, restore drill, and retention components are disabled by default and rejected in production; staging backups still originate on a cluster PVC. Provider backup/PITR/offsite and retention SLAs, key custody, bucket versioning/lifecycle, and production restore drills remain operator-owned and must be verified outside this repository (see [`phase6-operations.md`](phase6-operations.md#backup-offsite-copy)). |
 | T19 | Workload reaches cloud metadata or unintended internal services | Default-deny ingress/egress; explicit DNS, database, object-store, OTel, and collector rules; public egress excludes private ranges and `169.254.0.0/16`; production private egress is limited to PostgreSQL 5432 and HTTPS 443. | Production CIDRs are placeholders that must be narrowed to the real managed endpoints; kernel-level egress control is not modelled. |
 | T20 | Admission evidence is forged, lost, or drowns operators | Kyverno PolicyReports are raw evidence; forwarder sanitizes bounded fields, deduplicates, batches, and requires tenant-scoped RBAC; dashboard summarizes namespaces and open violations; signed receipts and PostgreSQL remain the historical system of record. | Forwarding is a scheduled/operator step; review that its credentials and schedule are healthy. |
 
@@ -175,8 +175,20 @@ API / worker pods ──► PostgreSQL + S3 ◄── PolicyReport forwarder
   explicit placeholders that must be replaced before production sync.
 - The default worker sandbox is process-based; Docker sandbox isolation is
   optional and host-dependent.
-- Staging PostgreSQL backups stay on a cluster PVC; offsite copies, encryption
-  keys, and restore drills remain operator responsibilities.
+- Staging PostgreSQL backups originate on a cluster PVC. The opt-in encrypted
+  offsite copy, scratch restore drill, and dry-run-default artifact retention
+  components are not enabled by default: they require operator-provisioned
+  secrets, a separate offsite bucket and encryption key, approved RPO/RTO and
+  retention policy, and a reviewed overlay change. Production keeps
+  provider-managed backups, PITR, offsite copies, restore tooling, and
+  lifecycle retention. See
+  [`phase6-operations.md`](phase6-operations.md#backup-offsite-copy).
+- Staging/production ingress-nginx edge limits and the per-process API limiter
+  are enforced per controller instance or process, not as one global quota.
+  Multi-replica ingress controllers need a shared edge limit, and production
+  remains manual-sync. Verify API `/metrics` bearer-token scraping and
+  PostgreSQL connection headroom before scaling replica counts; see
+  [`phase6-operations.md`](phase6-operations.md#api-scale-edge-protection).
 
 ## Verification checklist
 
@@ -189,5 +201,9 @@ API / worker pods ──► PostgreSQL + S3 ◄── PolicyReport forwarder
 - [ ] `cosign verify` and `cosign verify-attestation` succeed for SBOM, provenance, and image receipt.
 - [ ] `gh attestation verify` succeeds for provenance, SBOM, and receipt.
 - [ ] Every overlay is digest-pinned, `scripts/validate_manifests.py` passes, and Kyverno tests pass.
-- [ ] Production has a working `ClusterSecretStore`, managed database backups, TLS ingress, and narrowed egress CIDRs.
+- [ ] Production has a working `ClusterSecretStore`, managed PostgreSQL
+  backups/PITR, TLS ingress with real hostnames, narrowed egress CIDRs,
+  offsite copy/key custody, provider restore drill with approved RPO/RTO, and
+  monitoring/Alertmanager wiring with a shared edge limit for multi-replica
+  ingress controllers.
 - [ ] Release assets include the wheel, sdist, SARIF reports, SBOM, and receipts.

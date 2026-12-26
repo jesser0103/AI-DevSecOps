@@ -42,6 +42,31 @@ SERVICE_SECRET_KEYS = (
     "SECURITY_SERVICE_JWT_SECRET",
     "SECURITY_SERVICE_METRICS_TOKEN",
 )
+OPT_IN_COMPONENTS = ("offsite-backup", "restore-drill", "artifact-retention")
+PRODUCTION_FORBIDDEN_NAME_PREFIXES = (
+    "aida-postgres",
+    "aida-object-store",
+    "aida-offsite-backup",
+    "aida-restore-drill",
+    "aida-restore-scratch",
+    "aida-artifact-retention",
+)
+PRODUCTION_FORBIDDEN_COMPONENTS = frozenset(
+    {"database", "backup", "retention", "restore", "offsite"}
+)
+PRODUCTION_FORBIDDEN_IMAGE_MARKERS = ("postgres", "versitygw", "minio")
+OPT_IN_RESOURCE_NAMES = frozenset(
+    {
+        "aida-offsite-backup",
+        "aida-offsite-backup-egress",
+        "aida-restore-drill",
+        "aida-restore-drill-egress",
+        "aida-restore-scratch",
+        "aida-restore-scratch-ingress",
+        "aida-artifact-retention",
+    }
+)
+RESTORE_SCRATCH_IMAGE_PREFIX = "postgres:16-alpine@sha256:"
 
 
 class ManifestError(RuntimeError):
@@ -522,6 +547,57 @@ def validate_secrets(documents: list[Document], environment: str) -> None:
     )
 
 
+def validate_production_exclusions(documents: list[Document]) -> None:
+    """Reject in-cluster data/backup/restore/retention resources in production."""
+    for document in documents:
+        kind = document.value.get("kind")
+        if not isinstance(kind, str):
+            continue
+        name = metadata(document).get("name")
+        name_text = name if isinstance(name, str) else ""
+        lowered = name_text.lower()
+        labels = metadata(document).get("labels")
+        labels = labels if isinstance(labels, dict) else {}
+        reasons: list[str] = []
+        if name_text in OPT_IN_RESOURCE_NAMES or any(
+            lowered.startswith(prefix) for prefix in PRODUCTION_FORBIDDEN_NAME_PREFIXES
+        ):
+            reasons.append(
+                "resource belongs to an in-cluster data/backup/offsite/restore/retention component"
+            )
+        app_name = labels.get("app.kubernetes.io/name")
+        if isinstance(app_name, str) and (
+            app_name in OPT_IN_RESOURCE_NAMES
+            or any(
+                app_name.lower().startswith(prefix) for prefix in PRODUCTION_FORBIDDEN_NAME_PREFIXES
+            )
+        ):
+            reasons.append(
+                "app.kubernetes.io/name labels an in-cluster data/backup/offsite/restore/retention "
+                "component"
+            )
+        component = labels.get("app.kubernetes.io/component")
+        if isinstance(component, str) and component.lower() in PRODUCTION_FORBIDDEN_COMPONENTS:
+            reasons.append(f"component label {component!r} is not allowed in production")
+        part_of = labels.get("app.kubernetes.io/part-of")
+        if isinstance(part_of, str) and part_of in {"ai-devsecops-backup", "ai-devsecops-data"}:
+            reasons.append(f"part-of label {part_of!r} is not allowed in production")
+        pod_spec = workload_pod_spec(document)
+        if isinstance(pod_spec, dict):
+            for container, _ in containers(pod_spec):
+                image = container.get("image")
+                if isinstance(image, str) and any(
+                    marker in image.lower() for marker in PRODUCTION_FORBIDDEN_IMAGE_MARKERS
+                ):
+                    reasons.append("workload image is an in-cluster data/backup image")
+                    break
+        require(
+            not reasons,
+            f"production: {kind}/{name_text or '<unnamed>'} is not allowed: "
+            + "; ".join(dict.fromkeys(reasons)),
+        )
+
+
 def validate_backups(documents: list[Document], environment: str) -> None:
     cronjobs = {metadata(d).get("name"): d for d in documents if d.value.get("kind") == "CronJob"}
     pvcs = {
@@ -538,6 +614,7 @@ def validate_backups(documents: list[Document], environment: str) -> None:
             "aida-postgres-backups" not in pvcs,
             "production: in-cluster PostgreSQL backup storage is not allowed",
         )
+        validate_production_exclusions(documents)
         return
 
     backup = cronjobs.get("aida-postgres-backup")
@@ -605,6 +682,18 @@ def validate_backups(documents: list[Document], environment: str) -> None:
         "-mtime" in command and ("rm -f" in command or "-delete" in command),
         f"{environment}: PostgreSQL backup must prune expired archives",
     )
+    require(
+        re.search(r"sha256sum\s+[^\n]*\.dump[^\n]*>[^\n]*\.dump\.sha256", command) is not None
+        and "sha256sum -c" in command
+        and "aida-*.dump.sha256" in command,
+        f"{environment}: PostgreSQL backup must write, verify, and prune .sha256 sidecars",
+    )
+    require(
+        "trap cleanup_partial EXIT" in command
+        and 'rm -f "$file" "${file}.sha256"' in command
+        and "trap - EXIT" in command,
+        f"{environment}: PostgreSQL backup must remove partial archives on failure",
+    )
     env = {
         entry.get("name"): entry
         for entry in container.get("env", [])
@@ -656,6 +745,960 @@ def validate_backups(documents: list[Document], environment: str) -> None:
         and int(storage[:-2]) >= 1,
         f"{environment}: backup PVC must request at least 1Gi",
     )
+
+
+def _component_documents(component_dir: Path) -> list[Document]:
+    kustomization_path = component_dir / "kustomization.yaml"
+    require(
+        kustomization_path.is_file(),
+        f"opt-in component {component_dir}: missing kustomization.yaml",
+    )
+    kustomization = yaml.safe_load(kustomization_path.read_text(encoding="utf-8"))
+    require(
+        isinstance(kustomization, dict) and kustomization.get("kind") == "Component",
+        f"opt-in component {component_dir}: kustomization must be kind Component",
+    )
+    resources = kustomization.get("resources")
+    require(
+        isinstance(resources, list) and bool(resources),
+        f"opt-in component {component_dir}: kustomization needs resource files",
+    )
+    documents: list[Document] = []
+    for resource in resources:
+        require(
+            isinstance(resource, str) and bool(resource),
+            f"opt-in component {component_dir}: invalid resource",
+        )
+        path = component_dir / resource
+        require(
+            path.is_file(),
+            f"opt-in component {component_dir}: missing resource {resource}",
+        )
+        documents.extend(load_documents(path.read_text(encoding="utf-8"), str(path)))
+    return documents
+
+
+def _validate_component_image(image: Any, prefix: str) -> None:
+    require(isinstance(image, str) and bool(image), f"{prefix}: image is required")
+    lowered = image.lower()
+    require(
+        lowered == f"{APP_IMAGE}:main"
+        or (lowered.startswith(f"{APP_IMAGE}@sha256:") and DIGEST_IMAGE.match(lowered) is not None),
+        f"{prefix}: image must be the service image tagged :main "
+        "(overlays pin a digest) or a sha256 digest",
+    )
+
+
+def _validate_component_pod_security(pod_spec: dict[str, Any], prefix: str) -> None:
+    pod_security = pod_spec.get("securityContext", {})
+    require(isinstance(pod_security, dict), f"{prefix}: pod securityContext is required")
+    require(pod_security.get("runAsNonRoot") is True, f"{prefix}: pod must run as non-root")
+    require(
+        pod_security.get("seccompProfile", {}).get("type") == "RuntimeDefault",
+        f"{prefix}: pod must use the RuntimeDefault seccomp profile",
+    )
+    require(
+        pod_spec.get("automountServiceAccountToken") is False,
+        f"{prefix}: service account token must not be automounted",
+    )
+    require(
+        not pod_spec.get("hostNetwork")
+        and not pod_spec.get("hostPID")
+        and not pod_spec.get("hostIPC"),
+        f"{prefix}: host namespaces are not allowed",
+    )
+    for volume in pod_spec.get("volumes", []) or []:
+        if isinstance(volume, dict):
+            require("hostPath" not in volume, f"{prefix}: hostPath volumes are not allowed")
+    for container, _ in containers(pod_spec):
+        container_name = f"{prefix}/{container.get('name', '<unnamed>')}"
+        security = container.get("securityContext", {})
+        require(
+            isinstance(security, dict),
+            f"{container_name}: container securityContext is required",
+        )
+        require(
+            security.get("allowPrivilegeEscalation") is False,
+            f"{container_name}: allowPrivilegeEscalation must be false",
+        )
+        require(
+            security.get("privileged") is not True,
+            f"{container_name}: privileged containers are not allowed",
+        )
+        require(
+            security.get("readOnlyRootFilesystem") is True,
+            f"{container_name}: root filesystem must be read-only",
+        )
+        capabilities = security.get("capabilities", {})
+        require(
+            isinstance(capabilities, dict) and "ALL" in capabilities.get("drop", []),
+            f"{container_name}: all capabilities must be dropped",
+        )
+        resources = container.get("resources", {})
+        require(
+            isinstance(resources, dict)
+            and all(
+                isinstance(resources.get(section), dict)
+                and resources[section].get("cpu")
+                and resources[section].get("memory")
+                for section in ("requests", "limits")
+            ),
+            f"{container_name}: CPU and memory requests and limits are required",
+        )
+
+
+def _component_env(container: dict[str, Any], prefix: str) -> dict[str, dict[str, Any]]:
+    raw_env = container.get("env", [])
+    require(isinstance(raw_env, list), f"{prefix}: env must be a list")
+    env: dict[str, dict[str, Any]] = {}
+    for entry in raw_env:
+        require(isinstance(entry, dict), f"{prefix}: env entries must be mappings")
+        name = entry.get("name")
+        require(isinstance(name, str) and bool(name), f"{prefix}: env entries need a name")
+        require(name not in env, f"{prefix}: duplicate env entry {name}")
+        env[name] = entry
+    return env
+
+
+def _component_expect_secret_env(
+    container: dict[str, Any],
+    *,
+    env_name: str,
+    secret_name: str,
+    secret_key: str,
+    prefix: str,
+) -> None:
+    entry = _component_env(container, prefix).get(env_name)
+    require(entry is not None, f"{prefix}: env {env_name} is required")
+    assert entry is not None
+    secret_ref = entry.get("valueFrom", {}).get("secretKeyRef", {})
+    require(
+        "value" not in entry
+        and isinstance(secret_ref, dict)
+        and secret_ref.get("name") == secret_name
+        and secret_ref.get("key") == secret_key,
+        f"{prefix}: {env_name} must come from Secret {secret_name} key {secret_key}",
+    )
+
+
+def _component_bounded_cronjob(
+    cronjob: Document,
+    *,
+    name: str,
+    wave: str,
+    prefix: str,
+    max_starting_deadline: int,
+    max_backoff: int,
+    min_deadline: int,
+    max_deadline: int,
+) -> dict[str, dict[str, Any]]:
+    require(
+        annotations(cronjob).get("argocd.argoproj.io/sync-wave") == wave,
+        f"{prefix}: CronJob {name} must be applied in wave {wave}",
+    )
+    spec = policy_spec(cronjob)
+    schedule = spec.get("schedule")
+    require(
+        isinstance(schedule, str) and len(schedule.split()) == 5,
+        f"{prefix}: CronJob schedule must be a five-field cron expression",
+    )
+    require(
+        spec.get("concurrencyPolicy") == "Forbid",
+        f"{prefix}: CronJob must use concurrencyPolicy Forbid",
+    )
+    starting_deadline = spec.get("startingDeadlineSeconds")
+    require(
+        isinstance(starting_deadline, int)
+        and not isinstance(starting_deadline, bool)
+        and 1 <= starting_deadline <= max_starting_deadline,
+        f"{prefix}: startingDeadlineSeconds must be between 1 and {max_starting_deadline}",
+    )
+    for field in ("successfulJobsHistoryLimit", "failedJobsHistoryLimit"):
+        limit = spec.get(field)
+        require(
+            isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= 10,
+            f"{prefix}: {field} must be between 1 and 10",
+        )
+    job_template = spec.get("jobTemplate")
+    require(isinstance(job_template, dict), f"{prefix}: CronJob needs a jobTemplate")
+    job_spec = job_template.get("spec")
+    require(isinstance(job_spec, dict), f"{prefix}: CronJob needs a Job spec")
+    backoff = job_spec.get("backoffLimit")
+    require(
+        isinstance(backoff, int) and not isinstance(backoff, bool) and 0 <= backoff <= max_backoff,
+        f"{prefix}: backoffLimit must be bounded to 0-{max_backoff}",
+    )
+    active_deadline = job_spec.get("activeDeadlineSeconds")
+    require(
+        isinstance(active_deadline, int)
+        and not isinstance(active_deadline, bool)
+        and min_deadline <= active_deadline <= max_deadline,
+        f"{prefix}: activeDeadlineSeconds must be between {min_deadline} and {max_deadline}",
+    )
+    template = job_spec.get("template")
+    require(isinstance(template, dict), f"{prefix}: CronJob pod template is required")
+    pod_metadata = template.get("metadata")
+    require(isinstance(pod_metadata, dict), f"{prefix}: CronJob pod metadata is required")
+    pod_labels = pod_metadata.get("labels")
+    require(isinstance(pod_labels, dict), f"{prefix}: CronJob pod labels are required")
+    pod_spec = template.get("spec")
+    require(isinstance(pod_spec, dict), f"{prefix}: CronJob pod spec is required")
+    return {"labels": pod_labels, "spec": pod_spec}
+
+
+def _component_single_container(
+    pod_spec: dict[str, Any], *, name: str, prefix: str
+) -> dict[str, Any]:
+    require(not pod_spec.get("initContainers"), f"{prefix}: init containers are not allowed")
+    pod_containers = pod_spec.get("containers")
+    require(
+        isinstance(pod_containers, list)
+        and len(pod_containers) == 1
+        and isinstance(pod_containers[0], dict),
+        f"{prefix}: CronJob must run exactly one container",
+    )
+    container = pod_containers[0]
+    require(container.get("name") == name, f"{prefix}: container name must be {name}")
+    return container
+
+
+def _component_env_from_names(container: dict[str, Any], prefix: str) -> list[tuple[str, str]]:
+    raw = container.get("envFrom", [])
+    require(isinstance(raw, list), f"{prefix}: envFrom must be a list")
+    references: list[tuple[str, str]] = []
+    for entry in raw:
+        require(
+            isinstance(entry, dict) and len(entry) == 1,
+            f"{prefix}: envFrom entries must reference one source",
+        )
+        if "configMapRef" in entry:
+            config_map_ref = entry["configMapRef"]
+            name = config_map_ref.get("name") if isinstance(config_map_ref, dict) else None
+            require(isinstance(name, str) and bool(name), f"{prefix}: configMapRef needs a name")
+            references.append(("ConfigMap", name))
+        elif "secretRef" in entry:
+            secret_ref = entry["secretRef"]
+            name = secret_ref.get("name") if isinstance(secret_ref, dict) else None
+            require(isinstance(name, str) and bool(name), f"{prefix}: secretRef needs a name")
+            references.append(("Secret", name))
+        else:
+            require(False, f"{prefix}: envFrom may reference only ConfigMap or Secret")
+    return references
+
+
+def _component_volume(pod_spec: dict[str, Any], *, name: str, prefix: str) -> dict[str, Any]:
+    volumes = pod_spec.get("volumes", [])
+    require(isinstance(volumes, list), f"{prefix}: volumes must be a list")
+    matches = [
+        volume for volume in volumes if isinstance(volume, dict) and volume.get("name") == name
+    ]
+    require(len(matches) == 1, f"{prefix}: exactly one volume named {name} is required")
+    return matches[0]
+
+
+def _component_pvc_volume(
+    pod_spec: dict[str, Any], *, name: str, claim: str, prefix: str, read_only: bool
+) -> None:
+    volume = _component_volume(pod_spec, name=name, prefix=prefix)
+    pvc = volume.get("persistentVolumeClaim")
+    require(
+        isinstance(pvc, dict)
+        and pvc.get("claimName") == claim
+        and bool(pvc.get("readOnly")) is read_only,
+        f"{prefix}: volume {name} must mount PVC {claim}" + (" read-only" if read_only else ""),
+    )
+
+
+def _component_empty_dir_volume(
+    pod_spec: dict[str, Any], *, name: str, prefix: str, max_mi: int
+) -> None:
+    volume = _component_volume(pod_spec, name=name, prefix=prefix)
+    empty_dir = volume.get("emptyDir")
+    size_limit = empty_dir.get("sizeLimit") if isinstance(empty_dir, dict) else None
+    match = (
+        re.fullmatch(r"([1-9][0-9]*)(Mi|Gi)", size_limit) if isinstance(size_limit, str) else None
+    )
+    require(match is not None, f"{prefix}: volume {name} emptyDir must set a bounded sizeLimit")
+    assert match is not None
+    mib = int(match.group(1)) * (1024 if match.group(2) == "Gi" else 1)
+    require(mib <= max_mi, f"{prefix}: volume {name} emptyDir sizeLimit is too large")
+
+
+def _component_mount(
+    container: dict[str, Any],
+    *,
+    name: str,
+    mount_path: str,
+    prefix: str,
+    read_only: bool,
+) -> None:
+    mounts = container.get("volumeMounts", [])
+    require(isinstance(mounts, list), f"{prefix}: volumeMounts must be a list")
+    matches = [mount for mount in mounts if isinstance(mount, dict) and mount.get("name") == name]
+    require(len(matches) == 1, f"{prefix}: exactly one mount named {name} is required")
+    mount = matches[0]
+    require(mount.get("mountPath") == mount_path, f"{prefix}: mount {name} must use {mount_path}")
+    require(
+        bool(mount.get("readOnly")) is read_only,
+        f"{prefix}: mount {name} must be " + ("read-only" if read_only else "writable"),
+    )
+
+
+def validate_offsite_backup_component(
+    documents: list[Document], environment: str = "opt-in"
+) -> None:
+    prefix = f"{environment}: offsite backup"
+    service_account = one_named(
+        documents,
+        "ServiceAccount",
+        "aida-offsite-backup",
+        f"{prefix}: expected one ServiceAccount aida-offsite-backup",
+    )
+    require(
+        service_account.value.get("automountServiceAccountToken") is False,
+        f"{prefix}: ServiceAccount must disable token automount",
+    )
+    require(
+        annotations(service_account).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: ServiceAccount must be applied in wave -2",
+    )
+    policy = one_named(
+        documents,
+        "NetworkPolicy",
+        "aida-offsite-backup-egress",
+        f"{prefix}: expected one NetworkPolicy aida-offsite-backup-egress",
+    )
+    require(
+        annotations(policy).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: egress NetworkPolicy must be applied in wave -2",
+    )
+    policy_spec_value = policy_spec(policy)
+    require(
+        policy_spec_value.get("podSelector")
+        == {"matchLabels": {"app.kubernetes.io/name": "aida-offsite-backup"}},
+        f"{prefix}: egress policy must select only aida-offsite-backup pods",
+    )
+    require(
+        policy_spec_value.get("policyTypes") == ["Egress"],
+        f"{prefix}: egress policy must be egress-only",
+    )
+    egress = policy_spec_value.get("egress")
+    require(
+        isinstance(egress, list) and len(egress) == 3,
+        f"{prefix}: egress policy must have exactly DNS, object-store, and public HTTPS rules",
+    )
+    assert isinstance(egress, list)
+    dns_rule, store_rule, public_rule = egress
+    require(
+        isinstance(dns_rule, dict)
+        and dns_rule.get("to")
+        == [
+            {
+                "namespaceSelector": {
+                    "matchLabels": {"kubernetes.io/metadata.name": "kube-system"}
+                },
+                "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+            }
+        ]
+        and dns_rule.get("ports")
+        == [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+        f"{prefix}: first egress rule must allow only DNS to kube-dns",
+    )
+    require(
+        isinstance(store_rule, dict)
+        and store_rule.get("to")
+        == [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "aida-object-store"}}}]
+        and store_rule.get("ports") == [{"protocol": "TCP", "port": 9000}],
+        f"{prefix}: second egress rule must allow only the in-cluster simulation object store "
+        "on TCP 9000",
+    )
+    require(isinstance(public_rule, dict), f"{prefix}: public HTTPS egress rule is required")
+    public_to = public_rule.get("to")
+    require(
+        isinstance(public_to, list) and len(public_to) == 1 and isinstance(public_to[0], dict),
+        f"{prefix}: public HTTPS rule must target one ipBlock",
+    )
+    public_block = public_to[0].get("ipBlock")
+    require(
+        isinstance(public_block, dict) and public_block.get("cidr") == "0.0.0.0/0",
+        f"{prefix}: public HTTPS rule must use ipBlock 0.0.0.0/0 with explicit exclusions",
+    )
+    raw_except = public_block.get("except") if isinstance(public_block, dict) else None
+    require(
+        isinstance(raw_except, list) and bool(raw_except),
+        f"{prefix}: public HTTPS rule must exclude private and link-local ranges",
+    )
+    assert isinstance(raw_except, list)
+    try:
+        excluded = {ipaddress.ip_network(str(value), strict=False) for value in raw_except}
+    except ValueError as exc:
+        raise ManifestError(f"{prefix}: public HTTPS rule has an invalid exclusion") from exc
+    for required_range in (*PRIVATE_CIDRS, LINK_LOCAL_CIDR):
+        require(
+            required_range in excluded,
+            f"{prefix}: public HTTPS rule must exclude {required_range}",
+        )
+    require(
+        public_rule.get("ports") == [{"protocol": "TCP", "port": 443}],
+        f"{prefix}: public egress may allow only TCP 443",
+    )
+
+    cronjob = one_named(
+        documents,
+        "CronJob",
+        "aida-offsite-backup",
+        f"{prefix}: expected one CronJob aida-offsite-backup",
+    )
+    parts = _component_bounded_cronjob(
+        cronjob,
+        name="aida-offsite-backup",
+        wave="1",
+        prefix=prefix,
+        max_starting_deadline=3600,
+        max_backoff=2,
+        min_deadline=300,
+        max_deadline=3600,
+    )
+    pod_labels = parts["labels"]
+    require(
+        pod_labels.get("app.kubernetes.io/name") == "aida-offsite-backup"
+        and pod_labels.get("app.kubernetes.io/part-of") == "ai-devsecops-backup"
+        and pod_labels.get("app.kubernetes.io/component") == "backup",
+        f"{prefix}: pod labels must keep the offsite Job out of aida-app-egress",
+    )
+    pod_spec = parts["spec"]
+    require(
+        pod_spec.get("serviceAccountName") == "aida-offsite-backup",
+        f"{prefix}: CronJob must use ServiceAccount aida-offsite-backup",
+    )
+    require(
+        pod_spec.get("restartPolicy") == "OnFailure",
+        f"{prefix}: CronJob pods must use restartPolicy OnFailure",
+    )
+    _validate_component_pod_security(pod_spec, prefix)
+    container = _component_single_container(pod_spec, name="offsite", prefix=prefix)
+    _validate_component_image(container.get("image"), prefix)
+    require(
+        container.get("command") == ["/app/.venv/bin/python", "-m", "security_py.service"]
+        and container.get("args")
+        == ["offsite-backup", "--archive-dir", "/backups", "--scratch-dir", "/scratch"],
+        f"{prefix}: CronJob must run the module offsite-backup with /backups and /scratch",
+    )
+    require(
+        _component_env_from_names(container, prefix) == [("Secret", "aida-offsite-secrets")],
+        f"{prefix}: envFrom must reference only Secret aida-offsite-secrets",
+    )
+    env = _component_env(container, prefix)
+    require(
+        set(env) == {"HOME", "AWS_EC2_METADATA_DISABLED"},
+        f"{prefix}: env may contain only HOME and AWS_EC2_METADATA_DISABLED",
+    )
+    require(
+        env.get("HOME", {}).get("value") == "/tmp"
+        and env.get("AWS_EC2_METADATA_DISABLED", {}).get("value") == "true",
+        f"{prefix}: HOME=/tmp and AWS_EC2_METADATA_DISABLED=true are required",
+    )
+    for entry in env.values():
+        require(
+            "valueFrom" not in entry, f"{prefix}: literal env entries must not reference secrets"
+        )
+    _component_pvc_volume(
+        pod_spec,
+        name="backups",
+        claim="aida-postgres-backups",
+        prefix=prefix,
+        read_only=True,
+    )
+    _component_empty_dir_volume(pod_spec, name="scratch", prefix=prefix, max_mi=2048)
+    _component_empty_dir_volume(pod_spec, name="tmp", prefix=prefix, max_mi=64)
+    _component_mount(
+        container, name="backups", mount_path="/backups", prefix=prefix, read_only=True
+    )
+    _component_mount(
+        container, name="scratch", mount_path="/scratch", prefix=prefix, read_only=False
+    )
+    _component_mount(container, name="tmp", mount_path="/tmp", prefix=prefix, read_only=False)
+
+
+def validate_restore_drill_component(
+    documents: list[Document], environment: str = "opt-in"
+) -> None:
+    prefix = f"{environment}: restore drill"
+    service_account = one_named(
+        documents,
+        "ServiceAccount",
+        "aida-restore-drill",
+        f"{prefix}: expected one ServiceAccount aida-restore-drill",
+    )
+    require(
+        service_account.value.get("automountServiceAccountToken") is False,
+        f"{prefix}: ServiceAccount must disable token automount",
+    )
+    require(
+        annotations(service_account).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: ServiceAccount must be applied in wave -2",
+    )
+
+    egress_policy = one_named(
+        documents,
+        "NetworkPolicy",
+        "aida-restore-drill-egress",
+        f"{prefix}: expected one NetworkPolicy aida-restore-drill-egress",
+    )
+    require(
+        annotations(egress_policy).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: drill egress policy must be applied in wave -2",
+    )
+    egress_spec = policy_spec(egress_policy)
+    require(
+        egress_spec.get("podSelector")
+        == {"matchLabels": {"app.kubernetes.io/name": "aida-restore-drill"}},
+        f"{prefix}: drill egress policy must select only aida-restore-drill pods",
+    )
+    require(
+        egress_spec.get("policyTypes") == ["Egress"],
+        f"{prefix}: drill egress policy must be egress-only",
+    )
+    egress = egress_spec.get("egress")
+    require(
+        isinstance(egress, list) and len(egress) == 2,
+        f"{prefix}: drill egress must allow only DNS and the scratch PostgreSQL Service",
+    )
+    assert isinstance(egress, list)
+    dns_rule, scratch_rule = egress
+    require(
+        isinstance(dns_rule, dict)
+        and dns_rule.get("to")
+        == [
+            {
+                "namespaceSelector": {
+                    "matchLabels": {"kubernetes.io/metadata.name": "kube-system"}
+                },
+                "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+            }
+        ]
+        and dns_rule.get("ports")
+        == [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+        f"{prefix}: first drill egress rule must allow only DNS to kube-dns",
+    )
+    require(
+        isinstance(scratch_rule, dict)
+        and scratch_rule.get("to")
+        == [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "aida-restore-scratch"}}}]
+        and scratch_rule.get("ports") == [{"protocol": "TCP", "port": 5432}],
+        f"{prefix}: second drill egress rule must allow only aida-restore-scratch on TCP 5432",
+    )
+
+    ingress_policy = one_named(
+        documents,
+        "NetworkPolicy",
+        "aida-restore-scratch-ingress",
+        f"{prefix}: expected one NetworkPolicy aida-restore-scratch-ingress",
+    )
+    require(
+        annotations(ingress_policy).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: scratch ingress policy must be applied in wave -2",
+    )
+    ingress_spec = policy_spec(ingress_policy)
+    require(
+        ingress_spec.get("podSelector")
+        == {"matchLabels": {"app.kubernetes.io/name": "aida-restore-scratch"}},
+        f"{prefix}: scratch ingress policy must select only aida-restore-scratch pods",
+    )
+    require(
+        ingress_spec.get("policyTypes") == ["Ingress"],
+        f"{prefix}: scratch ingress policy must be ingress-only",
+    )
+    ingress = ingress_spec.get("ingress")
+    require(
+        isinstance(ingress, list)
+        and len(ingress) == 1
+        and isinstance(ingress[0], dict)
+        and ingress[0].get("from")
+        == [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "aida-restore-drill"}}}]
+        and ingress[0].get("ports") == [{"protocol": "TCP", "port": 5432}],
+        f"{prefix}: only aida-restore-drill pods may reach the scratch PostgreSQL Service "
+        "on TCP 5432",
+    )
+
+    scratch = one_named(
+        documents,
+        "Deployment",
+        "aida-restore-scratch",
+        f"{prefix}: expected one Deployment aida-restore-scratch",
+    )
+    require(
+        annotations(scratch).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: scratch Deployment must be applied in wave -2",
+    )
+    scratch_spec = policy_spec(scratch)
+    require(
+        scratch_spec.get("replicas") == 1,
+        f"{prefix}: scratch Deployment must run one replica",
+    )
+    require(
+        scratch_spec.get("strategy") == {"type": "Recreate"},
+        f"{prefix}: scratch Deployment must use strategy Recreate",
+    )
+    scratch_template = scratch_spec.get("template")
+    require(isinstance(scratch_template, dict), f"{prefix}: scratch pod template is required")
+    scratch_template_metadata = scratch_template.get("metadata")
+    require(
+        isinstance(scratch_template_metadata, dict),
+        f"{prefix}: scratch pod metadata is required",
+    )
+    scratch_labels = scratch_template_metadata.get("labels")
+    require(
+        isinstance(scratch_labels, dict)
+        and scratch_labels.get("app.kubernetes.io/name") == "aida-restore-scratch"
+        and scratch_labels.get("app.kubernetes.io/part-of") == "ai-devsecops-backup",
+        f"{prefix}: scratch pods must use the distinct aida-restore-scratch labels",
+    )
+    scratch_pod = scratch_template.get("spec")
+    require(isinstance(scratch_pod, dict), f"{prefix}: scratch pod spec is required")
+    _validate_component_pod_security(scratch_pod, prefix)
+    scratch_container = _component_single_container(
+        scratch_pod, name="scratch-postgres", prefix=prefix
+    )
+    scratch_image = scratch_container.get("image")
+    require(
+        isinstance(scratch_image, str)
+        and scratch_image.startswith(RESTORE_SCRATCH_IMAGE_PREFIX)
+        and DIGEST_IMAGE.match(scratch_image) is not None,
+        f"{prefix}: scratch PostgreSQL image must be digest-pinned "
+        f"{RESTORE_SCRATCH_IMAGE_PREFIX}<digest>",
+    )
+    require(
+        scratch_container.get("ports")
+        == [{"name": "postgres", "containerPort": 5432, "protocol": "TCP"}],
+        f"{prefix}: scratch PostgreSQL must expose only TCP 5432",
+    )
+    _component_expect_secret_env(
+        scratch_container,
+        env_name="POSTGRES_USER",
+        secret_name="aida-restore-drill-secrets",
+        secret_key="POSTGRES_USER",
+        prefix=prefix,
+    )
+    _component_expect_secret_env(
+        scratch_container,
+        env_name="POSTGRES_PASSWORD",
+        secret_name="aida-restore-drill-secrets",
+        secret_key="POSTGRES_PASSWORD",
+        prefix=prefix,
+    )
+    scratch_env = _component_env(scratch_container, prefix)
+    require(
+        scratch_env.get("POSTGRES_DB", {}).get("value") == "postgres",
+        f"{prefix}: scratch PostgreSQL must create POSTGRES_DB=postgres",
+    )
+    require("PGDATA" in scratch_env, f"{prefix}: scratch PostgreSQL must set PGDATA")
+    for probe in ("readinessProbe", "livenessProbe"):
+        require(probe in scratch_container, f"{prefix}: scratch PostgreSQL needs {probe}")
+    for volume_name, mount_path in (
+        ("data", "/var/lib/postgresql/data"),
+        ("run", "/var/run/postgresql"),
+        ("tmp", "/tmp"),
+    ):
+        _component_empty_dir_volume(scratch_pod, name=volume_name, prefix=prefix, max_mi=2048)
+        _component_mount(
+            scratch_container,
+            name=volume_name,
+            mount_path=mount_path,
+            prefix=prefix,
+            read_only=False,
+        )
+
+    service = one_named(
+        documents,
+        "Service",
+        "aida-restore-scratch",
+        f"{prefix}: expected one Service aida-restore-scratch",
+    )
+    require(
+        annotations(service).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: scratch Service must be applied in wave -2",
+    )
+    service_spec = policy_spec(service)
+    require(
+        service_spec.get("type") == "ClusterIP",
+        f"{prefix}: scratch Service must stay ClusterIP",
+    )
+    require(
+        service_spec.get("selector")
+        == {
+            "app.kubernetes.io/name": "aida-restore-scratch",
+            "app.kubernetes.io/instance": "aida",
+        },
+        f"{prefix}: scratch Service selector must match only aida-restore-scratch pods",
+    )
+    require(
+        service_spec.get("ports")
+        == [{"name": "postgres", "port": 5432, "targetPort": "postgres", "protocol": "TCP"}],
+        f"{prefix}: scratch Service must expose only TCP 5432",
+    )
+
+    cronjob = one_named(
+        documents,
+        "CronJob",
+        "aida-restore-drill",
+        f"{prefix}: expected one CronJob aida-restore-drill",
+    )
+    parts = _component_bounded_cronjob(
+        cronjob,
+        name="aida-restore-drill",
+        wave="1",
+        prefix=prefix,
+        max_starting_deadline=3600,
+        max_backoff=1,
+        min_deadline=300,
+        max_deadline=7200,
+    )
+    pod_labels = parts["labels"]
+    require(
+        pod_labels.get("app.kubernetes.io/name") == "aida-restore-drill"
+        and pod_labels.get("app.kubernetes.io/part-of") == "ai-devsecops-backup",
+        f"{prefix}: drill pod labels must keep it out of aida-app-egress",
+    )
+    pod_spec = parts["spec"]
+    require(
+        pod_spec.get("serviceAccountName") == "aida-restore-drill",
+        f"{prefix}: CronJob must use ServiceAccount aida-restore-drill",
+    )
+    require(
+        pod_spec.get("restartPolicy") == "Never",
+        f"{prefix}: drill CronJob pods must use restartPolicy Never",
+    )
+    _validate_component_pod_security(pod_spec, prefix)
+    container = _component_single_container(pod_spec, name="restore-drill", prefix=prefix)
+    _validate_component_image(container.get("image"), prefix)
+    command = container.get("command")
+    args = container.get("args")
+    require(
+        command == ["/bin/sh", "-c"]
+        and isinstance(args, list)
+        and len(args) == 1
+        and isinstance(args[0], str),
+        f"{prefix}: drill CronJob must run one bounded shell script",
+    )
+    script = args[0]
+    for required_fragment in (
+        "find /backups",
+        "aida-*.dump",
+        "sort",
+        "tail -n 1",
+        "security-admin restore-drill",
+        '--archive "$latest"',
+        "--rpo-target-seconds 86400",
+        "--rto-target-seconds 3600",
+    ):
+        require(
+            required_fragment in script,
+            f"{prefix}: drill script must select the newest verified archive and run restore-drill",
+        )
+    require(
+        "aida-postgres" not in script and "allow-empty-data" not in script,
+        f"{prefix}: drill script must never target the live database or relax row checks",
+    )
+    _component_expect_secret_env(
+        container,
+        env_name="SECURITY_SERVICE_DATABASE_URL",
+        secret_name="aida-service-secrets",
+        secret_key="SECURITY_SERVICE_DATABASE_URL",
+        prefix=prefix,
+    )
+    _component_expect_secret_env(
+        container,
+        env_name="AIDA_RESTORE_SCRATCH_DATABASE_URL",
+        secret_name="aida-restore-drill-secrets",
+        secret_key="AIDA_RESTORE_SCRATCH_DATABASE_URL",
+        prefix=prefix,
+    )
+    env = _component_env(container, prefix)
+    require(
+        set(env) == {"SECURITY_SERVICE_DATABASE_URL", "AIDA_RESTORE_SCRATCH_DATABASE_URL", "HOME"},
+        f"{prefix}: drill env may contain only live/scratch URL references and HOME",
+    )
+    require(
+        env.get("HOME", {}).get("value") == "/tmp",
+        f"{prefix}: drill env HOME must be /tmp",
+    )
+    _component_pvc_volume(
+        pod_spec,
+        name="backups",
+        claim="aida-postgres-backups",
+        prefix=prefix,
+        read_only=True,
+    )
+    _component_empty_dir_volume(pod_spec, name="tmp", prefix=prefix, max_mi=128)
+    _component_mount(
+        container, name="backups", mount_path="/backups", prefix=prefix, read_only=True
+    )
+    _component_mount(container, name="tmp", mount_path="/tmp", prefix=prefix, read_only=False)
+
+
+def validate_artifact_retention_component(
+    documents: list[Document], environment: str = "opt-in"
+) -> None:
+    prefix = f"{environment}: artifact retention"
+    service_account = one_named(
+        documents,
+        "ServiceAccount",
+        "aida-artifact-retention",
+        f"{prefix}: expected one ServiceAccount aida-artifact-retention",
+    )
+    require(
+        service_account.value.get("automountServiceAccountToken") is False,
+        f"{prefix}: ServiceAccount must disable token automount",
+    )
+    require(
+        annotations(service_account).get("argocd.argoproj.io/sync-wave") == "-2",
+        f"{prefix}: ServiceAccount must be applied in wave -2",
+    )
+    cronjob = one_named(
+        documents,
+        "CronJob",
+        "aida-artifact-retention",
+        f"{prefix}: expected one CronJob aida-artifact-retention",
+    )
+    cron_annotations = annotations(cronjob)
+    mode = cron_annotations.get("security.aida.io/retention-mode")
+    require(
+        mode in {"dry-run", "live"},
+        f"{prefix}: annotation security.aida.io/retention-mode must be dry-run or live",
+    )
+    parts = _component_bounded_cronjob(
+        cronjob,
+        name="aida-artifact-retention",
+        wave="1",
+        prefix=prefix,
+        max_starting_deadline=1800,
+        max_backoff=1,
+        min_deadline=300,
+        max_deadline=3600,
+    )
+    pod_labels = parts["labels"]
+    require(
+        pod_labels.get("app.kubernetes.io/name") == "aida-artifact-retention"
+        and pod_labels.get("app.kubernetes.io/component") == "retention"
+        and pod_labels.get("app.kubernetes.io/part-of") == "ai-devsecops",
+        f"{prefix}: pod labels must use aida-artifact-retention retention under ai-devsecops",
+    )
+    pod_spec = parts["spec"]
+    require(
+        pod_spec.get("serviceAccountName") == "aida-artifact-retention",
+        f"{prefix}: CronJob must use ServiceAccount aida-artifact-retention",
+    )
+    require(
+        pod_spec.get("restartPolicy") == "Never",
+        f"{prefix}: retention CronJob pods must use restartPolicy Never",
+    )
+    _validate_component_pod_security(pod_spec, prefix)
+    container = _component_single_container(pod_spec, name="retention", prefix=prefix)
+    _validate_component_image(container.get("image"), prefix)
+    require(
+        container.get("command") == ["/app/.venv/bin/python", "-m", "security_py.service"],
+        f"{prefix}: retention CronJob must run the service module directly",
+    )
+    raw_args = container.get("args")
+    require(
+        isinstance(raw_args, list)
+        and bool(raw_args)
+        and all(isinstance(value, str) for value in raw_args)
+        and raw_args[0] == "prune-artifacts",
+        f"{prefix}: retention CronJob must run prune-artifacts",
+    )
+    assert isinstance(raw_args, list)
+    args = raw_args[1:]
+    require(bool(args), f"{prefix}: prune-artifacts needs explicit retention arguments")
+    parsed: dict[str, str | bool] = {}
+    seen_options: set[str] = set()
+    index = 0
+    while index < len(args):
+        option = args[index]
+        if option == "--dry-run":
+            require("--dry-run" not in seen_options, f"{prefix}: duplicate option --dry-run")
+            seen_options.add("--dry-run")
+            parsed["--dry-run"] = True
+            index += 1
+            continue
+        if option not in {"--retention-days", "--batch-size", "--tenant"}:
+            require(False, f"{prefix}: unsupported prune-artifacts option {option}")
+        require(index + 1 < len(args), f"{prefix}: prune-artifacts option {option} needs a value")
+        value = args[index + 1]
+        require(option not in seen_options, f"{prefix}: duplicate prune-artifacts option {option}")
+        seen_options.add(option)
+        if option == "--tenant":
+            require(
+                re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", value) is not None,
+                f"{prefix}: tenant filter must be a bounded lowercase slug",
+            )
+            parsed[option] = value
+        else:
+            require(value.isdigit(), f"{prefix}: {option} must be a bounded positive integer")
+            parsed[option] = value
+        index += 2
+    retention_days = parsed.get("--retention-days")
+    batch_size = parsed.get("--batch-size")
+    require(
+        isinstance(retention_days, str)
+        and retention_days.isdigit()
+        and 1 <= int(retention_days) <= 3650,
+        f"{prefix}: prune-artifacts requires --retention-days between 1 and 3650",
+    )
+    require(
+        isinstance(batch_size, str) and batch_size.isdigit() and 1 <= int(batch_size) <= 1000,
+        f"{prefix}: prune-artifacts requires --batch-size between 1 and 1000",
+    )
+    dry_run = parsed.get("--dry-run") is True
+    if mode == "dry-run":
+        require(dry_run, f"{prefix}: retention-mode dry-run requires the --dry-run flag")
+    else:
+        require(not dry_run, f"{prefix}: live retention must remove --dry-run explicitly")
+        require(
+            cron_annotations.get("security.aida.io/retention-live-delete") == "approved",
+            f"{prefix}: live retention requires security.aida.io/retention-live-delete: approved",
+        )
+    require(
+        _component_env_from_names(container, prefix)
+        == [("ConfigMap", "aida-service-config"), ("Secret", "aida-service-secrets")],
+        f"{prefix}: envFrom must reference only ConfigMap aida-service-config and "
+        "Secret aida-service-secrets",
+    )
+    env = _component_env(container, prefix)
+    require(
+        set(env) == {"HOME", "AWS_EC2_METADATA_DISABLED"}
+        and env.get("HOME", {}).get("value") == "/tmp"
+        and env.get("AWS_EC2_METADATA_DISABLED", {}).get("value") == "true",
+        f"{prefix}: env may contain only HOME=/tmp and AWS_EC2_METADATA_DISABLED=true",
+    )
+    for entry in env.values():
+        require(
+            "valueFrom" not in entry, f"{prefix}: literal env entries must not reference secrets"
+        )
+    _component_empty_dir_volume(pod_spec, name="tmp", prefix=prefix, max_mi=64)
+    _component_mount(container, name="tmp", mount_path="/tmp", prefix=prefix, read_only=False)
+    require(
+        not any("persistentVolumeClaim" in volume for volume in pod_spec.get("volumes", [])),
+        f"{prefix}: retention CronJob must not mount the backup PVC",
+    )
+
+
+def validate_opt_in_components(kubernetes_root: Path) -> None:
+    components_root = kubernetes_root / "components"
+    validators = {
+        "offsite-backup": validate_offsite_backup_component,
+        "restore-drill": validate_restore_drill_component,
+        "artifact-retention": validate_artifact_retention_component,
+    }
+    for component_name in OPT_IN_COMPONENTS:
+        component_dir = components_root / component_name
+        require(
+            component_dir.is_dir(),
+            f"opt-in component {component_name}: directory {component_dir} is missing",
+        )
+        documents = _component_documents(component_dir)
+        validators[component_name](documents, "opt-in")
 
 
 def _exact_match_labels(selector: Any, expected: dict[str, str]) -> bool:
@@ -1273,6 +2316,32 @@ def validate_ingress(documents: list[Document], environment: str) -> None:
             isinstance(timeout, str) and timeout.isdigit() and 1 <= int(timeout) <= 120,
             f"{environment}: Ingress {timeout_key} must be bounded",
         )
+    for annotation_key, upper_bound in (
+        ("nginx.ingress.kubernetes.io/limit-rps", 1000),
+        ("nginx.ingress.kubernetes.io/limit-burst-multiplier", 20),
+        ("nginx.ingress.kubernetes.io/limit-connections", 1000),
+    ):
+        raw_limit = annotations_map.get(annotation_key)
+        require(
+            isinstance(raw_limit, str)
+            and raw_limit.isdigit()
+            and 1 <= int(raw_limit) <= upper_bound,
+            f"{environment}: Ingress {annotation_key} must be a bounded positive integer "
+            f"(1-{upper_bound}); unlimited edge traffic is not allowed",
+        )
+    for annotation_key in (
+        "nginx.ingress.kubernetes.io/limit-req-status-code",
+        "nginx.ingress.kubernetes.io/limit-conn-status-code",
+    ):
+        require(
+            annotation_key not in annotations_map,
+            f"{environment}: Ingress {annotation_key} is ignored by ingress-nginx; configure "
+            "the controller ConfigMap limit-req-status-code/limit-conn-status-code as 429",
+        )
+    require(
+        "nginx.ingress.kubernetes.io/limit-whitelist" not in annotations_map,
+        f"{environment}: Ingress must not bypass edge rate limiting with limit-whitelist",
+    )
     tls = spec.get("tls")
     require(
         isinstance(tls, list) and len(tls) == 1 and isinstance(tls[0], dict),
@@ -1643,6 +2712,13 @@ OBSERVABILITY_ALERTS: dict[str, tuple[str, str, str]] = {
     "AidaPostgresBackupJobFailed": ("backups", "critical", "postgres-backup-job-failed"),
     "AidaPostgresBackupStale": ("backups", "critical", "postgres-backup-stale"),
     "AidaPostgresBackupPvcUsageHigh": ("backups", "warning", "postgres-backup-pvc-usage-high"),
+    "AidaOffsiteBackupJobFailed": ("backups", "critical", "offsite-backup-job-failed"),
+    "AidaOffsiteBackupStale": ("backups", "critical", "offsite-backup-stale"),
+    "AidaRestoreDrillJobFailed": ("backups", "critical", "restore-drill-job-failed"),
+    "AidaRestoreDrillStale": ("backups", "critical", "restore-drill-stale"),
+    "AidaArtifactRetentionJobFailed": ("retention", "critical", "artifact-retention-job-failed"),
+    "AidaArtifactRetentionStale": ("retention", "warning", "artifact-retention-stale"),
+    "AidaArtifactRetentionRunFailed": ("retention", "warning", "artifact-retention-run-failed"),
     "AidaPolicyReportForwarderJobFailed": (
         "forwarder",
         "warning",
@@ -1994,6 +3070,9 @@ def main() -> int:
         )
         validate_argocd(documents)
         print("argocd: ok")
+
+        validate_opt_in_components(args.kubernetes_root)
+        print("kubernetes/opt-in-components: ok")
 
         validate_observability_paths(args.observability_root, args.operations_doc)
         print("observability: ok")

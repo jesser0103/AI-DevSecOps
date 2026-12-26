@@ -40,11 +40,25 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SECURITY_SERVICE_ARTIFACT_ROOT=/data/artifacts \
     SECURITY_SERVICE_WORKSPACE_ROOT=/data/workspaces
 
+ENV DEBIAN_FRONTEND=noninteractive
+
 RUN groupadd --gid "${GID}" aida \
-    && useradd --uid "${UID}" --gid aida --create-home --home-dir /home/aida aida \
+    && useradd --uid "${UID}" --gid aida --create-home --home-dir /home/aida aida
+
+# The Kubernetes PostgreSQL StatefulSet and backup CronJob pin the 16.x
+# server/client line. Debian trixie only ships a 17 client, so add the official
+# PGDG repository and install the matching 16 client for pg_restore drills.
+RUN install -d /usr/share/postgresql-common/pgdg \
+    && python -c 'import urllib.request; urllib.request.urlretrieve("https://www.postgresql.org/media/keys/ACCC4CF8.asc", "/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc")' \
+    && codename="$(. /etc/os-release; printf '%s' "${VERSION_CODENAME:-trixie}")" \
+    && printf '%s\n' "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${codename}-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
     && apt-get update \
     && apt-get upgrade --yes --no-install-recommends \
-    && apt-get install --yes --no-install-recommends ca-certificates git openssh-client \
+    && apt-get install --yes --no-install-recommends \
+        ca-certificates \
+        git \
+        openssh-client \
+        postgresql-client-16 \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /data/checkouts /data/artifacts /data/workspaces \
     && chown -R "${UID}:${GID}" /data

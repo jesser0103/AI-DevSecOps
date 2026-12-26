@@ -22,7 +22,7 @@ from prometheus_client import (
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .models import ScanJob
+from .models import RetentionRun, ScanJob
 from .queue import (
     STATUS_CANCELLED,
     STATUS_FAILED,
@@ -160,10 +160,98 @@ class ServiceMetrics:
             "HTTP requests rejected by the in-process rate limiter.",
             registry=self.registry,
         )
+        self.retention_last_run = Gauge(
+            "security_artifact_retention_last_run_timestamp_seconds",
+            "Start time of the latest artifact retention pass, refreshed on scrape.",
+            registry=self.registry,
+        )
+        self.retention_last_success = Gauge(
+            "security_artifact_retention_last_success_timestamp_seconds",
+            "Completion time of the latest successful artifact retention pass.",
+            registry=self.registry,
+        )
+        self.retention_last_reported = Gauge(
+            "security_artifact_retention_last_reported_artifacts",
+            "Artifacts reported by the latest completed retention pass (would-delete for dry-run).",
+            registry=self.registry,
+        )
+        self.retention_last_deleted_bytes = Gauge(
+            "security_artifact_retention_last_deleted_bytes",
+            "Artifact bytes reported by the latest completed retention pass.",
+            registry=self.registry,
+        )
+        self.retention_last_failed = Gauge(
+            "security_artifact_retention_last_failed_deletions",
+            "Blob deletions that failed in the latest completed retention pass.",
+            registry=self.registry,
+        )
+        self.retention_last_dry_run = Gauge(
+            "security_artifact_retention_last_dry_run",
+            "Whether the latest completed retention pass was a dry run (1/0).",
+            registry=self.registry,
+        )
+        self.retention_last_run_failed = Gauge(
+            "security_artifact_retention_last_run_failed",
+            "Whether the latest completed retention pass failed without completing (1/0).",
+            registry=self.registry,
+        )
 
     def render(self) -> bytes:
         """Return the current exposition payload."""
         return generate_latest(self.registry)
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+async def refresh_retention_metrics(
+    session: AsyncSession,
+    metrics: ServiceMetrics,
+) -> None:
+    """Refresh artifact retention gauges for one scrape."""
+    latest = await session.scalar(
+        select(RetentionRun)
+        .order_by(RetentionRun.started_at.desc(), RetentionRun.id.desc())
+        .limit(1)
+    )
+    if latest is None:
+        metrics.retention_last_run.set(0)
+        metrics.retention_last_success.set(0)
+        metrics.retention_last_reported.set(0)
+        metrics.retention_last_deleted_bytes.set(0)
+        metrics.retention_last_failed.set(0)
+        metrics.retention_last_dry_run.set(0)
+        metrics.retention_last_run_failed.set(0)
+        return
+
+    metrics.retention_last_run.set(_as_utc(latest.started_at).timestamp())
+    last_success = await session.scalar(
+        select(func.max(RetentionRun.finished_at)).where(RetentionRun.status == "succeeded")
+    )
+    metrics.retention_last_success.set(
+        _as_utc(last_success).timestamp() if isinstance(last_success, datetime) else 0
+    )
+    completed = await session.scalar(
+        select(RetentionRun)
+        .where(RetentionRun.finished_at.is_not(None), RetentionRun.status != "locked")
+        .order_by(RetentionRun.finished_at.desc(), RetentionRun.id.desc())
+        .limit(1)
+    )
+    if completed is None:
+        metrics.retention_last_reported.set(0)
+        metrics.retention_last_deleted_bytes.set(0)
+        metrics.retention_last_failed.set(0)
+        metrics.retention_last_dry_run.set(0)
+        metrics.retention_last_run_failed.set(0)
+        return
+    metrics.retention_last_reported.set(completed.deleted)
+    metrics.retention_last_deleted_bytes.set(completed.deleted_bytes)
+    metrics.retention_last_failed.set(completed.failed)
+    metrics.retention_last_dry_run.set(1 if completed.dry_run else 0)
+    metrics.retention_last_run_failed.set(1 if completed.status == "failed" else 0)
 
 
 async def refresh_queue_metrics(
@@ -207,5 +295,6 @@ __all__ = [
     "SCAN_STATUSES",
     "ServiceMetrics",
     "refresh_queue_metrics",
+    "refresh_retention_metrics",
     "start_worker_metrics_server",
 ]

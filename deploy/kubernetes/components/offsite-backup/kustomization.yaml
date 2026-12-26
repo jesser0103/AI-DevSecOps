@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Opt-in for development/staging only: add this component to an overlay's
+# `components` list after creating `aida-offsite-secrets` (see
+# bootstrap-secrets.sh and docs/phase6-operations.md). Never include it in
+# production: production keeps provider-managed PostgreSQL backups and PITR.
+resources:
+  - serviceaccount.yaml
+  - networkpolicy.yaml
+  - cronjob.yaml

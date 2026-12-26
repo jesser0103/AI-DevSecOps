@@ -42,6 +42,7 @@ def test_migrations_create_schema_and_match_models(tmp_path) -> None:
         "evidence",
         "artifacts",
         "policy_reports",
+        "retention_runs",
         "revoked_tokens",
     } <= tables
 

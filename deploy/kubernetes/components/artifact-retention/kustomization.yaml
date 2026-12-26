@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Opt-in and disabled by default: no overlay includes this component until an
+# operator adds it in a reviewed change. The default Job runs
+# `prune-artifacts --dry-run`; live deletion requires both removing
+# `--dry-run` and setting security.aida.io/retention-mode: live with
+# security.aida.io/retention-live-delete: approved after confirming a recent
+# verified backup. Never include this component in production (managed
+# storage retention is provider-owned there).
+resources:
+  - serviceaccount.yaml
+  - cronjob.yaml

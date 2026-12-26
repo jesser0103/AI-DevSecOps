@@ -253,6 +253,29 @@ class PolicyReport(Base):
     )
 
 
+class RetentionRun(Base):
+    """Outcome of one scheduled or operator-driven artifact retention pass."""
+
+    __tablename__ = "retention_runs"
+    __table_args__ = (Index("ix_retention_runs_started_at", "started_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    tenant_slug: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    retention_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    batch_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    cutoff: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    deleted: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    deleted_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+
 class RevokedToken(Base):
     """A JWT identifier that must be rejected before its natural expiry."""
 

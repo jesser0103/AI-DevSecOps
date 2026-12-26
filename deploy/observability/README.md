@@ -8,7 +8,7 @@ deploy a second monitoring stack. The local compose stack in
 
 | Path | Purpose |
 |---|---|
-| `rules/aida-alerts.yaml` | Canonical plain Prometheus rule file (all 24 alerts) |
+| `rules/aida-alerts.yaml` | Canonical plain Prometheus rule file (all 31 alerts) |
 | `tests/aida-alerts.test.yaml` | `promtool test rules` cases: firing on synthetic bad input and quiet on healthy input |
 | `scrape/prometheus.yml` | Minimal scrape job examples for API, worker, and prerequisite controllers |
 | `../../docs/phase6-operations.md` | SLI/threshold table, per-alert runbooks, rotation, rollback, and escalation guidance |
@@ -44,7 +44,7 @@ deploy a second monitoring stack. The local compose stack in
   outside Git. The shipped scrape example intentionally has no Alertmanager
   block so it does not hard-code one operator's receiver topology.
 
-The 24 alerts cover:
+The 31 alerts cover:
 
 - API: scrape unavailability, metrics database-refresh errors, 5xx ratio, and
   p95 latency.
@@ -58,6 +58,13 @@ The 24 alerts cover:
   `aida-policies-enforce`.
 - PostgreSQL dev/staging backups: failed backup Job, stale/missing successful
   backup, and backup PVC usage.
+- Offsite encrypted copies (opt-in dev/staging): failed copy Job and
+  stale/missing verified offsite copy.
+- Scratch restore drills (opt-in dev/staging): failed drill Job and stale/missing
+  weekly verified restore.
+- Artifact retention (opt-in dev/staging, dry-run by default): failed retention
+  Job, stale/missing retention pass, and recorded failed pass/blob deletions
+  from API retention gauges.
 - PolicyReport forwarder: failed Job and stale forwarding.
 - Ingress: TLS certificate expiry within 14 days where ingress-nginx exposes
   `nginx_ingress_controller_ssl_expire_time_seconds`.
@@ -102,6 +109,13 @@ example, a backup schedule change also changes the stale window).
 | PostgreSQL backup Job | failed `aida-postgres-backup-*` Job started after `lastSuccessfulTime` | immediate | `AidaPostgresBackupJobFailed` | `postgres-backup-job-failed` |
 | PostgreSQL backup age | `time() - lastSuccessfulTime` (or creation time if none) | `> 27h` (daily schedule + 3h grace) for `5m` | `AidaPostgresBackupStale` | `postgres-backup-stale` |
 | Backup PVC capacity | `kubelet_volume_stats_used_bytes / capacity_bytes` | `> 85%` for `15m` | `AidaPostgresBackupPvcUsageHigh` | `postgres-backup-pvc-usage-high` |
+| Offsite backup Job | failed `aida-offsite-backup-*` Job started after `lastSuccessfulTime` | immediate | `AidaOffsiteBackupJobFailed` | `offsite-backup-job-failed` |
+| Offsite backup freshness | `time() - lastSuccessfulTime` (or creation time if none) | `> 27h` (daily 03:47 UTC schedule + 3h grace) for `5m` | `AidaOffsiteBackupStale` | `offsite-backup-stale` |
+| Restore drill Job | failed `aida-restore-drill-*` Job started after `lastSuccessfulTime` | immediate | `AidaRestoreDrillJobFailed` | `restore-drill-job-failed` |
+| Restore drill freshness | `time() - lastSuccessfulTime` (or creation time if none) | `> 8d` (weekly Sunday 04:43 UTC schedule + 24h grace) for `5m` | `AidaRestoreDrillStale` | `restore-drill-stale` |
+| Artifact retention Job | failed `aida-artifact-retention-*` Job started after `lastSuccessfulTime` | immediate | `AidaArtifactRetentionJobFailed` | `artifact-retention-job-failed` |
+| Artifact retention freshness | `time() - lastSuccessfulTime` (or creation time if none) | `> 27h` (daily 05:23 UTC schedule + 3h grace) for `5m` | `AidaArtifactRetentionStale` | `artifact-retention-stale` |
+| Artifact retention outcome | `security_artifact_retention_last_run_failed` or `security_artifact_retention_last_failed_deletions` | `== 1` or `> 0` for `5m` | `AidaArtifactRetentionRunFailed` | `artifact-retention-run-failed` |
 | Forwarder Job | failed `aida-policy-report-forwarder-*` Job started after `lastSuccessfulTime` | immediate | `AidaPolicyReportForwarderJobFailed` | `policy-report-forwarder-job-failed` |
 | Forwarder freshness | `time() - lastSuccessfulTime` (or creation time if none) | `> 20m` (four missed 5m schedules) for `5m` | `AidaPolicyReportForwarderStale` | `policy-report-forwarder-stale` |
 | Ingress TLS expiry | `nginx_ingress_controller_ssl_expire_time_seconds - time()` | `< 14d` for `10m`, only where metric exists | `AidaIngressTlsCertificateExpiring` | `ingress-tls-certificate-expiring` |
@@ -118,8 +132,8 @@ Notes on the measurements:
   `condition="true"` failure plus CronJob `lastSuccessfulTime` rather than
   just "a Job exists": a failed Job older than the last success is resolved by a
   later success; intermediate pod retries (`kube_job_status_failed`) do not
-  fire. If no success has ever been recorded, creation time `0` is used as the
-  baseline.
+  fire. If no success has ever been recorded, the CronJob creation time is
+  used as the baseline.
 - PVC capacity/usage metrics come from kubelet (`kubelet_volume_stats_*`), not
   kube-state-metrics. Ensure node/kubelet scraping is enabled if the PVC usage
   alert is required. It is scoped to `ai-devsecops-dev` and
@@ -127,6 +141,19 @@ Notes on the measurements:
 - The ingress TLS rule is conditional by design: if the ingress controller does
   not expose `nginx_ingress_controller_ssl_expire_time_seconds`, the rule
   produces no samples and stays silent instead of failing.
+- The offsite-backup, restore-drill, and artifact-retention components are
+  opt-in for `ai-devsecops-dev` and `ai-devsecops-staging` only. Their Job and
+  freshness rules are keyed on `kube_cronjob_*`/`kube_job_*` series, so when a
+  component is not installed (the default) the series are absent and those
+  alerts stay silent. Production uses provider-managed backups, restore
+  tooling, and storage retention and rejects these components.
+- The retention outcome alert reads API `/metrics` gauges refreshed from the
+  latest `retention_runs` record (`security_artifact_retention_last_run_failed`
+  and `security_artifact_retention_last_failed_deletions`). Both gauges are `0`
+  when no retention pass exists, so the default dry-run-disabled deployment
+  stays quiet. A dry-run pass succeeds with zero failed deletions; a live pass
+  with failed blob deletions records a failed outcome while keeping the
+  affected rows for retry.
 
 ## Metrics token and worker privacy
 

@@ -59,10 +59,20 @@ spec:
                   mkdir -p /backups
                   timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
                   file="/backups/aida-${timestamp}.dump"
+                  cleanup_partial() {
+                    rm -f "$file" "${file}.sha256"
+                  }
+                  trap cleanup_partial EXIT
                   pg_dump -h aida-postgres -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc -f "$file"
                   test -s "$file"
                   pg_restore --list "$file" >/dev/null
-                  find /backups -type f -name 'aida-*.dump' \
+                  (
+                    cd /backups
+                    sha256sum "aida-${timestamp}.dump" > "aida-${timestamp}.dump.sha256"
+                    sha256sum -c "aida-${timestamp}.dump.sha256" >/dev/null
+                  )
+                  trap - EXIT
+                  find /backups -type f \( -name 'aida-*.dump' -o -name 'aida-*.dump.sha256' \) \
                     -mtime +"${BACKUP_RETENTION_DAYS}" | while IFS= read -r old; do
                     rm -f "$old"
                   done

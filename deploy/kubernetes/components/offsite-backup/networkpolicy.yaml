@@ -1,0 +1,53 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aida-offsite-backup-egress
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+  labels:
+    app.kubernetes.io/name: aida-network-policy
+    app.kubernetes.io/instance: aida
+    app.kubernetes.io/part-of: ai-devsecops
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  # Pods use a distinct part-of label so aida-app-egress does not select them;
+  # this policy is the only egress path for the offsite copy Job.
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aida-offsite-backup
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Development/staging simulation only: a second bucket on the in-cluster
+    # S3-compatible object store. A real offsite target is reached over HTTPS
+    # below; keep that endpoint outside the cluster and the bucket separate.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aida-object-store
+      ports:
+        - protocol: TCP
+          port: 9000
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443

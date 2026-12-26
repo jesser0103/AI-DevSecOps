@@ -232,6 +232,30 @@ nor that a restore drill succeeded. Manual operator approval for RPO/RTO and
 the restore drill is still required before any manual sync of
 `aida-production`; never auto-sync or auto-merge production changes.
 
+Explicit production prerequisites (all operator-owned; none are provisioned by
+this repository):
+
+- `ClusterSecretStore/aida-secrets` and the remote values for the service
+  (`DATABASE_URL`, `JWT_SECRET`, `METRICS_TOKEN` and any provider credentials)
+  and forwarder (`policy-report-forwarder-api-url`, `-tenant`, `-token`) keys,
+  with object-store/offsite credentials in the managed secret store;
+- real lowercase Ingress hostnames, a valid TLS Secret, and externally managed
+  DNS/certificate renewal (replace placeholders before sync);
+- managed PostgreSQL with TLS, connection budget sized for the chosen replica
+  counts, provider-managed automated backups, PITR, offsite/cross-region copy,
+  documented RPO/RTO approved by the owner, and a completed provider restore
+  drill (the in-cluster backup/offsite/restore-drill/retention components are
+  rejected in production);
+- managed S3/object store with TLS, versioning/lifecycle/retention approved for
+  audit evidence, separate encryption key custody, and narrowed private egress
+  CIDRs (replace the `10.0.0.0/8` placeholders);
+- a production monitoring receiver/Alertmanager with `alerting.alertmanagers`
+  and `rule_files`/PrometheusRule wiring, a read-only mounted
+  `credentials_file` for `SECURITY_SERVICE_METRICS_TOKEN`, and a shared edge
+  rate-limit layer in front of any multi-replica ingress controller;
+- production image digests signed/attested through the promotion gate, and
+  manual sync approval for `aida-production` and `aida-policies-enforce`.
+
 ## Operating and troubleshooting
 
 Inspect forwarder status without dumping Secret data:
@@ -299,6 +323,348 @@ Common failures:
 - Do not copy the forwarder Secret into another namespace or widen its RBAC.
   The forwarder ServiceAccount intentionally cannot read Secrets or list
   PolicyReports in other namespaces.
+
+## Backup copies, offsite encryption, restore drills, and retention
+
+These controls are opt-in for development and staging only. None of the three
+components (`offsite-backup`, `restore-drill`, `artifact-retention`) is included
+in `deploy/kubernetes/overlays/{dev,staging,production}` by default. Production
+never installs these in-cluster data/DR Jobs; it keeps provider-managed
+PostgreSQL backups, point-in-time recovery (PITR), offsite replication,
+provider restore tooling, and object-lifecycle retention, which are
+operator-owned prerequisites listed in
+[`phase6-acceptance.md`](phase6-acceptance.md). The production preflight and
+overlay validator reject these components and their resources in production.
+
+<a id="backup-offsite-copy"></a>
+### Verified backups and opt-in offsite copies
+
+The nightly `aida-postgres-backup` CronJob (dev/staging) runs `pg_dump -Fc`,
+verifies the archive with `pg_restore --list`, and writes a one-line
+`<64-hex-sha256>  <archive-name>` sidecar at
+`/backups/aida-<timestamp>.dump.sha256` next to the archive. It verifies the
+sidecar with `sha256sum -c`, removes a partial dump and sidecar if the run
+fails before verification, and prunes expired `.dump` files together with
+their `.sha256` sidecars using `BACKUP_RETENTION_DAYS` (default `7`). Local
+retention on the PVC is separate from offsite retention.
+
+The opt-in `deploy/kubernetes/components/offsite-backup` component adds:
+
+| Resource | Contract |
+|---|---|
+| ServiceAccount | `aida-offsite-backup` (no token automount) |
+| NetworkPolicy | `aida-offsite-backup-egress`: DNS, in-cluster object-store TCP 9000, and public TCP 443 excluding private/link-local ranges; distinct pod label so it does not inherit `aida-app-egress` |
+| CronJob | `aida-offsite-backup`, daily `47 3 * * *` UTC (after the 02:17 backup), `Forbid`, bounded deadlines, read-only backup PVC, bounded `/scratch` and `/tmp` `emptyDir` |
+| Secret input | `aida-offsite-secrets` via `envFrom` (never mounted on the backup PVC and never stored with archives) |
+
+Required `aida-offsite-secrets` keys: `AIDA_OFFSITE_S3_BUCKET` (a bucket
+separate from the live artifact bucket), `AIDA_OFFSITE_S3_PREFIX` (default
+`postgres-backups`; relative POSIX path), `AIDA_OFFSITE_S3_REGION` (default
+`us-east-1`), optional `AIDA_OFFSITE_S3_ENDPOINT_URL`,
+`OFFSITE_BACKUP_ENCRYPTION_KEY` (base64 of exactly 32 random bytes), and
+`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (optional `AWS_SESSION_TOKEN`)
+scoped only to the offsite bucket/prefix. The command intentionally reads no
+database URL, JWT secret, or service token environment variables.
+
+Bootstrap or update the dev/staging Secret through the existing secret flow
+(the script preserves an existing key across `AIDA_FORCE=1` unless
+`OFFSITE_BACKUP_ENCRYPTION_KEY` is explicitly supplied, validates the key
+decodes to 32 bytes, never prints values, and writes files under a `mktemp -d`
+directory removed on exit). Supply credential values from your approved
+secret-handling environment rather than shell history or command arguments:
+
+```bash
+AIDA_NAMESPACE=ai-devsecops-staging \
+AIDA_ENVIRONMENT=staging \
+AIDA_BOOTSTRAP_OFFSITE=1 \
+AIDA_OFFSITE_S3_BUCKET='<separate-offsite-bucket>' \
+AIDA_OFFSITE_S3_PREFIX=postgres-backups \
+AIDA_OFFSITE_S3_ENDPOINT_URL='<https://s3-compatible-endpoint>' \
+./deploy/kubernetes/bootstrap-secrets.sh
+```
+
+Then add `../../components/offsite-backup` to the dev/staging overlay's
+`components` list in a reviewed change (and digest-pin the rendered image as
+usual). Run one bounded Job manually to validate:
+
+```bash
+kubectl create job --from=cronjob/aida-offsite-backup \
+  -n ai-devsecops-staging aida-offsite-backup-manual
+kubectl logs -n ai-devsecops-staging job/aida-offsite-backup-manual
+```
+
+What one pass does (`security-admin offsite-backup --archive-dir /backups
+--scratch-dir /scratch`):
+
+1. Selects all regular `aida-<name>.dump` archives in `/backups` in sorted
+   order. It requires at least one archive and verifies every archive against
+   its one-line `.sha256` sidecar before encrypting. A missing, truncated,
+   corrupted, or mismatched archive fails that archive's accounting.
+2. Encrypts client-side with AES-256-GCM in bounded chunks (format magic
+   `AIDAOFFSITE1\n`, format name `aida-offsite-backup-v1`, fresh random
+   salt/nonces, per-chunk AAD bindings; plaintext is never uploaded). The key
+   comes only from `OFFSITE_BACKUP_ENCRYPTION_KEY` and is never written to the
+   encrypted object, manifest, logs, or object metadata.
+3. Uploads `<prefix>/<archive>.enc` and a JSON manifest
+   `<prefix>/<archive>.json` (`format`, `archive`, `encryption:
+   "AES-256-GCM-chunked"`, SHA-256 digests, and byte sizes) to the separate
+   bucket, downloads both again, decrypts and verifies plaintext/ciphertext
+   digests and sizes byte-for-byte without writing plaintext to disk. On
+   failure it makes a best-effort deletion of both remote objects.
+4. Prints a bounded JSON report (`scanned`, `uploaded`, `verified`, `failed`,
+   `ok`, per-archive status and sanitized error category) and exits non-zero
+   unless every scanned archive is verified. Unexpected client exceptions are
+   reduced to exception type names so endpoints or request details are not
+   echoed.
+
+Operator retention/versioning guidance: enable versioning (and object lock /
+immutability where available) on the offsite bucket, keep noncurrent versions
+long enough to recover from accidental overwrite or deletion, and set
+lifecycle expiration to match the approved evidence-retention and recovery
+window. Do not expire offsite objects before the required restore horizon or
+let the bucket lifecycle race the backup pass. Keep old encryption key
+versions in the secret store for as long as archives encrypted with them must
+remain readable; the format does not embed a key identifier, so replacing the
+key without retaining the previous key makes older `.enc` objects
+unrecoverable. Restrict bucket credentials to the offsite prefix/bucket and
+apply provider-side encryption as an additional layer (not a substitute for the
+client-side key).
+
+The offsite path is disabled in production; production relies on the managed
+PostgreSQL provider's automated backups, PITR, cross-region/offsite copies, and
+separate key custody. Verify those provider controls outside this repository.
+
+<a id="scratch-restore-drills"></a>
+### Scratch restore drills and RPO/RTO
+
+The opt-in `deploy/kubernetes/components/restore-drill` component proves an
+archive is restorable without writing to the live database:
+
+- `aida-restore-scratch` is an ephemeral single-replica PostgreSQL Deployment
+  and ClusterIP Service backed only by `emptyDir` (no PVC, non-root UID/GID
+  `70`, read-only root filesystem, probes, bounded temporary volumes) that
+  holds no live data and can be recreated at will.
+- NetworkPolicies allow the scratch database ingress only from
+  `aida-restore-drill` pods on TCP 5432 and allow drill egress only to DNS and
+  the scratch Service on TCP 5432. The drill has no path to the live PostgreSQL
+  Service.
+- The weekly `aida-restore-drill` CronJob (`43 4 * * 0` UTC, after the backup
+  and offsite copy; `Forbid`; bounded deadline) selects the newest
+  `aida-*.dump` from the read-only backup PVC and runs
+  `security-admin restore-drill --archive "$latest" --rpo-target-seconds 86400
+  --rto-target-seconds 3600`. It reads the live database URL from
+  `aida-service-secrets` only so the command can reject collisions; it never
+  restores into it. The scratch URL comes from
+  `aida-restore-drill-secrets` key `AIDA_RESTORE_SCRATCH_DATABASE_URL`, with
+  `POSTGRES_USER`/`POSTGRES_PASSWORD` used by the scratch PostgreSQL pod.
+
+Bootstrap the scratch Secret with `AIDA_BOOTSTRAP_RESTORE_DRILL=1` (the script
+generates a password unless supplied, requires a scratch database name matching
+`aida_restore_drill_[a-z0-9_]{1,42}`, validates the user, and URL-encodes the
+credentials). Then add `../../components/restore-drill` to a dev/staging
+overlay in a reviewed change.
+
+The drill command (`restore.py`) requires an explicit
+`AIDA_RESTORE_SCRATCH_DATABASE_URL`; it refuses system databases, any scratch
+database name not matching `aida_restore_drill_[a-z0-9_]{1,42}`, and any
+scratch target whose database name or host/port collides with
+`SECURITY_SERVICE_DATABASE_URL`. It validates that the archive verifies against
+its `.sha256` sidecar, resolves the packaged single Alembic head, creates an
+empty scratch database through the admin `postgres` database, runs
+`pg_restore --exit-on-error --no-owner --no-privileges --clean --if-exists`
+against the scratch target only, and verifies that the restored database has
+exactly one Alembic `version_num` equal to the packaged head and non-empty
+representative rows for `tenant`, `scan_job`, `findings`, and `evidence`
+(plus artifact count). `--allow-empty-data` relaxes only the non-empty row
+counts for an intentionally empty database; it never relaxes the revision or
+archive checks. The scratch database is recreated per run and reset/dropped in
+a `finally` block so failures do not leave data behind.
+
+The bounded JSON report includes: `archive` and `archive_sha256`,
+`backup_created_at` and `backup_created_at_source` (filename timestamp
+`aida-YYYYMMDDTHHMMSSZ.dump` when parseable, otherwise the archive mtime),
+`rpo_seconds`, `rpo_target_seconds`, `rpo_within_target`, `rto_seconds`,
+`rto_target_seconds`, `rto_within_target`, `total_duration_seconds`,
+`expected_alembic_revision`, `restored_alembic_revision`, `row_counts`,
+`representative_rows_verified`, `scratch_database`, and
+`scratch_cleaned_up`. RPO is the wall-clock age of the chosen archive at drill
+start and RTO is the measured `pg_restore` duration; both targets must be
+between 1 and 604800 seconds (defaults 86400 and 3600) and the command exits
+non-zero if either target is exceeded or any verification fails. Tune the
+targets only after the operator approves RPO/RTO; a failed drill must trigger
+the restore-drill alert runbooks above, not a silent retry against live data.
+
+Manual drill (diagnostic, one sequential Job): trigger a Job from the CronJob
+while no scheduled run is active. Never mount or point a manual drill at the
+live database. Production restore procedures are provider-managed, approved
+separately, and tested in an isolated environment; this component is rejected
+in production.
+
+<a id="artifact-retention-component"></a>
+### Opt-in artifact retention component
+
+`security-admin prune-artifacts` remains an explicit operator command (see
+[`phase4-service.md`](phase4-service.md#artifact-retention)). The opt-in
+`deploy/kubernetes/components/artifact-retention` component schedules it in
+dev/staging only and defaults to **dry-run**:
+
+- CronJob `aida-artifact-retention` runs daily `23 5 * * *` UTC (after the
+  backup and offsite copy), `concurrencyPolicy: Forbid`, with bounded deadline
+  and history; it uses the service ConfigMap/Secret (`aida-service-config`,
+  `aida-service-secrets`) and has no backup-PVC mount.
+- Default args: `prune-artifacts --retention-days 30 --batch-size 200
+  --dry-run`; the default metadata annotation is
+  `security.aida.io/retention-mode: "dry-run"`.
+- A `--tenant <slug>` filter is supported for a scoped pass; retention must be
+  at least 1 day (component validator bounds 1-3650 days) and batch size must
+  be 1-1000. A PostgreSQL advisory lock (`pg_try_advisory_lock`) serializes
+  concurrent runs across pods; a locked pass records `status: "locked"` and
+  exits successfully without deleting or failing. SQLite tests use a
+  process-local lock.
+- Each run records a `retention_runs` row (migration
+  `4f7a2c9d1e03_add_retention_runs.py`) with start/finish, status, dry-run,
+  tenant filter, window, batch size, counts/bytes, and sanitized error type.
+  Batch deletes remove the object-store blob first and then the artifact row,
+  committing per batch; a failed blob deletion increments `failed`, keeps the
+  row for a later retry, marks the run failed, and makes the CLI exit non-zero.
+  Dry-run counts matching candidate artifacts and bytes without deleting rows
+  or blobs (the bounded output labels them "Would delete"); only expired
+  `Artifact` rows/blobs are candidates and unexpired artifacts, evidence,
+  findings, audit rows, and other tables remain intact.
+- The API `/metrics` endpoint refreshes retention gauges from the latest
+  completed non-locked pass:
+  `security_artifact_retention_last_run_timestamp_seconds`,
+  `security_artifact_retention_last_success_timestamp_seconds`,
+  `security_artifact_retention_last_reported_artifacts`,
+  `security_artifact_retention_last_deleted_bytes`,
+  `security_artifact_retention_last_failed_deletions`,
+  `security_artifact_retention_last_dry_run`, and
+  `security_artifact_retention_last_run_failed`. All are `0` when no pass has
+  run, so the default disabled overlay stays quiet.
+
+No retention Job runs by default because the component is absent from every
+overlay. Keeping it in dry-run reports candidates without deleting; live
+deletion is an explicit reviewed change that requires all of these
+preconditions:
+
+1. A recent verified backup exists (with matching `.sha256` sidecar for
+   dev/staging) and, in dev/staging, a scratch restore drill has succeeded
+   within the drill window; confirm the archive includes the artifact metadata
+   you intend to delete and that the object-store bucket is backed up
+   consistently with PostgreSQL. (In production this Job is not installed;
+   object-store lifecycle policies are provider-managed.)
+2. The approved evidence-retention window has been reviewed against the
+   tenant/audit requirements; confirm unexpired records and audit evidence must
+   remain intact.
+3. In a reviewed change to the component/overlay: remove `--dry-run`, set the
+   CronJob annotation `security.aida.io/retention-mode: "live"`, and add
+   `security.aida.io/retention-live-delete: "approved"`. The validator rejects
+   live mode without the approval annotation or dry-run mode without the flag.
+4. Run one sequential Job manually first and inspect the bounded report/counts
+   and `retention_runs` row; confirm only expired artifacts were removed and
+   unexpired records remain. Then restore the normal schedule if appropriate.
+
+If failed deletions or a failed run occur, follow the
+`artifact-retention-job-failed`, `artifact-retention-stale`, and
+`artifact-retention-run-failed` runbooks above; do not delete rows or blobs
+manually to silence an alert. Production uses provider-managed storage
+lifecycle/retention and rejects this component.
+
+<a id="api-scale-edge-protection"></a>
+## API scaling and edge protection
+
+### Ingress edge rate limits
+
+Staging and production Ingresses apply conservative, operator-tunable
+ingress-nginx rate limits (dev has no Ingress):
+
+| Annotation | Staging | Production | Notes |
+|---|---|---|---|
+| `nginx.ingress.kubernetes.io/limit-rps` | `10` | `20` | Allowed requests per second per client IP per nginx instance |
+| `nginx.ingress.kubernetes.io/limit-burst-multiplier` | `3` | `3` | Burst allowance multiplier (`limit-burst-multiplier`) |
+| `nginx.ingress.kubernetes.io/limit-connections` | `20` | `40` | Concurrent connections per client IP per nginx instance |
+
+Ingress-nginx has no per-Ingress annotation for the rejection status code:
+`limit-req-status-code` and `limit-conn-status-code` are global controller
+ConfigMap settings (default `503`), and the Ingress-specific spelling of these
+two keys is ignored. As an operator prerequisite, set both to `"429"` in the
+ingress-nginx controller ConfigMap so client throttling is distinguishable
+from an upstream failure; the manifest validator rejects the misleading
+Ingress annotation keys.
+
+`limit-whitelist` is intentionally forbidden. `scripts/validate_manifests.py`
+rejects missing, zero, negative, unlimited, non-integer, or out-of-range
+values (`limit-rps`/`limit-connections` must be 1-1000,
+`limit-burst-multiplier` 1-20), any `limit-whitelist` bypass, and status-code
+annotations that ingress-nginx ignores. Tune these only in a reviewed overlay
+change and keep the validator/test contract in sync.
+
+These edge limits **complement, not replace** the per-process API limiter in
+`security_py` (`RATE_LIMIT_REQUESTS`, `RATE_LIMIT_HOST_MULTIPLIER`,
+`RATE_LIMIT_WINDOW_SECONDS`). The built-in limiter keys per API process
+(credentials/cookies are hashed before use), so each API replica has its own
+budget; ingress-nginx limits are also enforced per controller instance/client
+IP, not as a single global quota. Neither is a substitute for the other:
+edge limits protect ingress/connection resources and throttle abusive clients
+before they reach the API, while the application limiter bounds per-credential
+and per-host work even inside the cluster. Multi-replica ingress-nginx
+controllers or a multi-node/HA ingress deployment need a shared edge limit
+(for example, the cloud load balancer/WAF in front of ingress-nginx or a
+reviewed ingress controller configuration that provides a shared quota) if a
+cluster-wide per-client limit is required. Do not add Redis, a new stateful
+dependency, or a second rate-limit store to this repository to approximate
+shared state.
+
+### Replica guidance and operator actions before scaling
+
+Current overlay replicas: dev `aida-api=1`, `aida-worker=1`; staging
+`aida-api=1`, `aida-worker=1`; production `aida-api=3`, `aida-worker=4` (with
+topology spread, resource sizing, and PodDisruptionBudgets `minAvailable: 2`
+for API and `maxUnavailable: 1` for worker). The worker claims queued jobs
+with PostgreSQL `FOR UPDATE SKIP LOCKED` and bounded retries/visibility
+timeouts, so multiple worker replicas are safe; API replicas are stateless
+except for per-process limiter counters and metric counters.
+
+Supported guidance: dev and staging are single-replica smoke/validation
+environments; staging DR and scaling drills can briefly raise replicas for
+verification but are not capacity environments. Production starts at 3 API / 4
+worker replicas and should scale API replicas only for request concurrency or
+CPU saturation and worker replicas for queue depth/age/scan concurrency, not
+to exceed database connection capacity or scanner/object-store limits. There
+is no Redis or new stateful dependency in this architecture; PostgreSQL is the
+queue and coordination store.
+
+Before any horizontal scaling change, the operator must:
+
+1. Check database connection budget: each API/worker engine uses a SQLAlchemy
+   pool of `pool_size=5` plus `max_overflow=10` per process, so add
+   `(api_replicas + worker_replicas) * 15` potential connections plus
+   migration/drill/admin sessions against the PostgreSQL provider's connection
+   limit and proxy pool. Raise the database plan/connection budget or tune pool
+   settings in a reviewed change before exceeding headroom.
+2. Confirm the approved ingress/edge rate-limit path and the per-process
+   limiter boundary above; understand that adding API replicas increases total
+   in-cluster per-credential/host budget unless `RATE_LIMIT_REQUESTS` or the
+   shared edge layer is adjusted deliberately. Multi-replica ingress
+   controllers require shared edge limits as described above.
+3. Verify `/metrics` auth and scrape configuration remain valid at the new
+   replica count: API `/metrics` must require the bearer token
+   (`SECURITY_SERVICE_METRICS_TOKEN` via `aida-service-secrets` and a mounted
+   read-only Prometheus `credentials_file`), never expose inline credentials,
+   and stay reachable only through the in-cluster Service and NetworkPolicy.
+   Worker metrics are unauthenticated and private by design: keep them
+   reachable only from namespace `monitoring` via `aida-worker-ingress` TCP
+   `9101`, with no Ingress/NodePort/LoadBalancer, and ensure Prometheus scrapes
+   every new pod through the Service. `/metrics` responses must stay bounded;
+   scaling multiplies counter series by processes, so keep the scrape
+   interval and retention tuned and never expose the endpoints publicly.
+4. Verify cluster capacity (CPU/memory requests/limits, node autoscaling
+   headroom, PVC/object-store throughput, scanner concurrency), that the
+   production PDB still allows voluntary disruptions at the chosen replica
+   count, and that the migration Job remains a single-run pre-sync job (never
+   scale it). Apply changes only through a reviewed Git PR and manual sync for
+   `aida-production`/`aida-policies-enforce`; never enable auto-sync or
+   auto-merge.
 
 ## Post-publication image digest promotion
 
@@ -700,7 +1066,7 @@ PolicyReports, source code, or prompts into tickets, logs, or alert annotations.
 ### Runbook: No successful PostgreSQL backup within the window (`AidaPostgresBackupStale`)
 
 - **Symptom:** `AidaPostgresBackupStale` is firing: no successful `aida-postgres-backup` completion has been recorded for more than 27 hours (daily schedule plus 3 hours of grace) in `ai-devsecops-dev` or `ai-devsecops-staging`.
-- **Query:** `time() - max by (namespace) (kube_cronjob_status_last_successful_time{...} or 0 * kube_cronjob_created{...}) > 97200`; also check `kubectl get cronjob/job -n <namespace>`, CronJob `suspend`, `lastScheduleTime`, and kube-state-metrics scrape health.
+- **Query:** `time() - max by (namespace) (kube_cronjob_status_last_successful_time{...} or kube_cronjob_created{...}) > 97200`; also check `kubectl get cronjob/job -n <namespace>`, CronJob `suspend`, `lastScheduleTime`, and kube-state-metrics scrape health.
 - **Likely causes:** CronJob suspended or mis-scheduled, repeated backup failures (see backup Job runbook), Kubernetes scheduler/controller issue, or kube-state-metrics scrape missing (the rule cannot evaluate stale series if the metric is absent).
 - **Safe mitigation:** Inspect CronJob status, recent Jobs, events, and backup logs bounded; fix suspension/schedule/credentials/storage faults. If a manual catch-up is needed, run one reviewed one-off Job from the CronJob and confirm the archive; never fabricate success timestamps or skip a restore check.
 - **Rollback and escalation:** Revert a correlated backup schedule/config change via reviewed PR. Escalate persistent scheduling/storage faults; in production verify provider-managed backup status in the provider console because this rule/Job is scoped to dev/staging.
@@ -716,6 +1082,76 @@ PolicyReports, source code, or prompts into tickets, logs, or alert annotations.
 - **Rollback and escalation:** Revert a retention/backup-script change that caused accumulation via reviewed PR; escalate storage expansion if the storage class cannot grow. Verify backups remain restorable after cleanup.
 - **Recovery verification:** PVC usage stays below 85% for 15 minutes, the latest backup is present and readable, `AidaPostgresBackupPvcUsageHigh` clears, and future backup Jobs continue to succeed.
 
+<a id="runbook-offsite-backup-job-failed"></a>
+### Runbook: Offsite encrypted backup copy Job failed (`AidaOffsiteBackupJobFailed`)
+
+- **Symptom:** `AidaOffsiteBackupJobFailed` is firing: a failed `aida-offsite-backup-*` Job started after the CronJob's last successful verified offsite copy in `ai-devsecops-dev` or `ai-devsecops-staging`.
+- **Query:** Rule expression using `kube_job_failed{condition="true"}` and `kube_job_status_start_time` compared with `kube_cronjob_status_last_successful_time`; inspect the Job condition and bounded pod logs (the CLI prints only a bounded JSON report with counts and error categories).
+- **Likely causes:** Missing or invalid `aida-offsite-secrets` (`OFFSITE_BACKUP_ENCRYPTION_KEY` must decode to 32 bytes, S3 bucket/endpoint/region and credentials), unreachable or mis-scoped second bucket/prefix, missing or truncated archive or `.sha256` sidecar mismatch, egress NetworkPolicy/DNS denial, or object-store upload failure after encryption.
+- **Safe mitigation:** Never print the encryption key, credentials, full environment, or archive contents; inspect Secret names/keys and Event messages only. Verify the source archive and sidecar on the backup PVC with `sha256sum -c` through a controlled pod, confirm `aida-offsite-secrets` was provisioned/updated through the managed secret flow or `AIDA_BOOTSTRAP_OFFSITE=1`, and check reachability of the separate bucket/prefix. The flow encrypts client-side with a key stored separately from the archive and deletes partial remote objects on failure; fix the cause, then run one sequential catch-up Job from the CronJob while no scheduled run is active and confirm the verified `.enc` plus manifest.
+- **Rollback and escalation:** Revert a correlated component/secret/image change through a reviewed PR and secret rotation. Production does not install this Job and must use provider-managed backups/PITR with separately managed encryption keys; escalate object-store, key-custody, or credential faults to the owning team.
+- **Recovery verification:** A new offsite Job completes, `lastSuccessfulTime` advances, `AidaOffsiteBackupJobFailed` clears, the remote `.enc` and manifest metadata match the verified plaintext digest and size, and a scratch restore drill from the latest verified archive still passes.
+
+<a id="runbook-offsite-backup-stale"></a>
+### Runbook: Offsite encrypted backup copy is stale (`AidaOffsiteBackupStale`)
+
+- **Symptom:** `AidaOffsiteBackupStale` is firing: the `aida-offsite-backup` CronJob in `ai-devsecops-dev` or `ai-devsecops-staging` has not recorded a successful verified offsite copy for more than 27 hours (daily 03:47 UTC schedule plus 3 hours of grace).
+- **Query:** `time() - max by (namespace) (kube_cronjob_status_last_successful_time{...} or kube_cronjob_created{...}) > 97200`; also inspect `kubectl get cronjob/jobs`, `suspend`, `lastScheduleTime`, and kube-state-metrics scrape health.
+- **Likely causes:** Component not installed (the rule is silent because no series exist), CronJob suspended or mis-scheduled, repeated offsite Job failures (missing key/credentials, bucket outage, egress denial), source backup missing so no verified archive exists, or kube-state-metrics not scraped.
+- **Safe mitigation:** Restore schedule/suspension and fix the underlying failure using the offsite Job runbook. Confirm a recent verified source backup exists before copying; if a manual catch-up is needed, run one sequential reviewed Job from the CronJob and verify bounded report output. Never fabricate success timestamps, upload unencrypted archives, or store the encryption key alongside the archive.
+- **Rollback and escalation:** Revert a correlated schedule/component/config change through a reviewed PR. Production uses provider-managed backups and offsite copies; verify provider backup/copy status in the provider console and escalate failures to the provider/owning team.
+- **Recovery verification:** `lastSuccessfulTime` is recent (well within 27 hours), `AidaOffsiteBackupStale` clears after 5 minutes, the remote encrypted object's manifest matches the verified archive SHA-256 and size, and the latest offsite copy is restorable in a scratch drill.
+
+<a id="runbook-restore-drill-job-failed"></a>
+### Runbook: Scratch restore drill Job failed (`AidaRestoreDrillJobFailed`)
+
+- **Symptom:** `AidaRestoreDrillJobFailed` is firing: a failed `aida-restore-drill-*` Job started after the CronJob's last successful drill in `ai-devsecops-dev` or `ai-devsecops-staging`.
+- **Query:** Rule expression using `kube_job_failed{condition="true"}` and `kube_job_status_start_time` compared with `kube_cronjob_status_last_successful_time`; inspect the Job condition and bounded pod logs for verification failures (never print database URLs, connection strings, credentials, or data rows).
+- **Likely causes:** Latest archive truncated/corrupted or `.sha256` sidecar mismatch, restored Alembic revision differs from the packaged single head, missing representative rows for `tenant`/`scan_job`/`findings`/`evidence`, scratch PostgreSQL (`aida-restore-scratch` Deployment/Service/Secret) not ready or unreachable, live database target not rejected as expected, RPO age or RTO restore duration above targets, or the service image lacks `pg_restore`.
+- **Safe mitigation:** Confirm the drill only targets the scratch database (`aida_restore_drill_*` on a host/port distinct from the live database) and that the live database was untouched. Inspect `aida-restore-drill-secrets` key names and scratch pod/Service readiness without printing values; list archives and verify `.sha256` sidecars through a controlled pod. If the archive is corrupt, preserve it for analysis, rely on the previous verified archive, and fix the backup path. If the scratch stack or NetworkPolicy is misconfigured, repair it and run one explicit manual drill Job from the CronJob with a bounded target; the drill drops/recreates the scratch database and resets it in `finally`. Do not point the drill at the live database or restore into it without an approved incident procedure.
+- **Rollback and escalation:** Revert a correlated image/component/secret/NetworkPolicy change through a reviewed PR. Treat verified backup corruption or missing representative rows as a data-loss risk and escalate to the owning team; production restore is provider-managed and requires explicit approval, never this CronJob.
+- **Recovery verification:** A new drill Job completes and reports one matching Alembic revision, representative row counts, and RPO/RTO within the configured targets; the scratch database is cleaned up, the live database remains untouched, `AidaRestoreDrillJobFailed` clears, and the latest verified archive is recorded as restorable.
+
+<a id="runbook-restore-drill-stale"></a>
+### Runbook: Scratch restore drill is stale (`AidaRestoreDrillStale`)
+
+- **Symptom:** `AidaRestoreDrillStale` is firing: the `aida-restore-drill` CronJob in `ai-devsecops-dev` or `ai-devsecops-staging` has not recorded a successful verified drill for more than 8 days (weekly Sunday 04:43 UTC schedule plus 24 hours of grace).
+- **Query:** `time() - max by (namespace) (kube_cronjob_status_last_successful_time{...} or kube_cronjob_created{...}) > 691200`; also inspect `kubectl get cronjob/jobs`, `suspend`, `lastScheduleTime`, the scratch PostgreSQL Deployment/Service, and kube-state-metrics scrape health.
+- **Likely causes:** Component not installed (the rule stays silent because no series exist), CronJob suspended or mis-scheduled, repeated failed drills, scratch PostgreSQL or its Secret unavailable, or no recent verified archive to restore.
+- **Safe mitigation:** Restore the schedule and scratch stack, fix the underlying drill failure using the restore drill runbook, and confirm a recent verified archive exists. Keep the drill isolated to the scratch database and run one sequential reviewed catch-up Job if needed; never shorten or bypass Alembic/row verification to make a drill pass.
+- **Rollback and escalation:** Revert a correlated schedule/component change through a reviewed PR. Production restore testing is provider-managed and approved separately; escalate persistent archive or scratch platform faults to the owning team.
+- **Recovery verification:** `lastSuccessfulTime` is within the 8-day window, `AidaRestoreDrillStale` clears after 5 minutes, a completed drill report shows matching Alembic revision and representative rows with RPO/RTO in target, and the live database remains untouched.
+
+<a id="runbook-artifact-retention-job-failed"></a>
+### Runbook: Artifact retention Job failed (`AidaArtifactRetentionJobFailed`)
+
+- **Symptom:** `AidaArtifactRetentionJobFailed` is firing: a failed `aida-artifact-retention-*` Job started after the CronJob's last successful pass in `ai-devsecops-dev` or `ai-devsecops-staging`.
+- **Query:** Rule expression using `kube_job_failed{condition="true"}` and `kube_job_status_start_time` compared with `kube_cronjob_status_last_successful_time`; inspect the Job condition, bounded Job logs, and the latest `retention_runs` row fields (status, dry_run, counts, error type) without dumping artifact paths or tenant data.
+- **Likely causes:** Database or object store unavailable/credentials rotated, invalid retention flags or tenant slug, missing service image command, or an exception during a batch; a `locked` outcome exits successfully and records status `locked` rather than failing. Live deletions require a recent verified backup and restore drill before enabling.
+- **Safe mitigation:** Keep the component in its dry-run default (`--dry-run`, `security.aida.io/retention-mode: "dry-run"`) until live deletion is explicitly approved. Use dry-run output to inspect candidate counts without deleting rows or blobs; fix connectivity/Secret references/config through the reviewed flow. Failed blob deletions keep their rows for retry; never delete rows or blobs manually to clear the failure. After a verified backup and successful restore drill, remove `--dry-run`, set the mode annotation to `"live"` and add `security.aida.io/retention-live-delete: "approved"` in a reviewed change, then run one sequential Job from the CronJob. Pruning only removes expired artifact rows/blobs and preserves unexpired records and audit evidence.
+- **Rollback and escalation:** Stop the schedule or return it to dry-run through a reviewed PR if failures persist or unintended deletion is suspected; escalate data-integrity suspicions to security/data owners and restore only from a verified backup if required. Production does not install this Job and uses provider-managed storage lifecycle/retention.
+- **Recovery verification:** A new Job completes with a bounded successful report, the latest `retention_runs` row records `status="succeeded"` with expected dry-run/live mode, `AidaArtifactRetentionJobFailed` clears, and unexpired artifacts plus audit evidence remain intact.
+
+<a id="runbook-artifact-retention-stale"></a>
+### Runbook: Artifact retention pass is stale (`AidaArtifactRetentionStale`)
+
+- **Symptom:** `AidaArtifactRetentionStale` is firing: the `aida-artifact-retention` CronJob in `ai-devsecops-dev` or `ai-devsecops-staging` has not recorded a successful pass for more than 27 hours (daily 05:23 UTC schedule plus 3 hours of grace), so expired artifacts and blobs may accumulate.
+- **Query:** `time() - max by (namespace) (kube_cronjob_status_last_successful_time{...} or kube_cronjob_created{...}) > 97200`; also inspect `kubectl get cronjob/jobs`, `suspend`, `lastScheduleTime`, `retention_runs` history, and kube-state-metrics scrape health.
+- **Likely causes:** Component not installed (the rule stays silent because no series exist), CronJob suspended or mis-scheduled, repeated failing passes, API/database/object-store outage, or kube-state-metrics scrape gap.
+- **Safe mitigation:** Restore the schedule and fix the underlying failure using the retention Job runbook. Keep the default dry-run mode until a recent verified backup and successful scratch restore drill exist and live deletion is approved in a reviewed change; run one sequential catch-up Job if needed and check bounded counts. Never force-delete rows/blobs or disable the run lock to clear a backlog.
+- **Rollback and escalation:** Revert a correlated schedule/component/config change through a reviewed PR. Production uses provider-managed storage lifecycle/retention; verify lifecycle status in the provider console and escalate failures to the owning team.
+- **Recovery verification:** `lastSuccessfulTime` is recent (well within 27 hours), `AidaArtifactRetentionStale` clears after 5 minutes, retention gauges/report counts reflect the completed pass, and only expired artifacts were candidates or deleted.
+
+<a id="runbook-artifact-retention-run-failed"></a>
+### Runbook: Recorded artifact retention pass failed (`AidaArtifactRetentionRunFailed`)
+
+- **Symptom:** `AidaArtifactRetentionRunFailed` is firing: API `/metrics` gauges from the latest completed non-locked retention pass report `security_artifact_retention_last_run_failed == 1` or `security_artifact_retention_last_failed_deletions > 0` for 5 minutes.
+- **Query:** `max by (job) (security_artifact_retention_last_run_failed{job="security-api"}) == 1` or `max by (job) (security_artifact_retention_last_failed_deletions{job="security-api"}) > 0`, plus bounded `retention_runs` fields and Job logs (never print object keys, database URLs, or credentials).
+- **Likely causes:** Blob deletion failed after the row was kept for retry (object store unavailable, permissions/lifecycle conflict, bucket/prefix misconfiguration), database error during a batch, invalid runtime configuration, or a live pass interrupted mid-batch. Both gauges are `0` when no pass has run, so the default disabled/dry-run deployment stays silent.
+- **Safe mitigation:** Do not manually delete rows or blobs. Inspect the latest failed row's error type and failed deletion count, fix object-store/database connectivity or configuration, and confirm the component mode (dry-run by default). Re-run dry-run first, then a single sequential live pass only if a recent verified backup and successful restore drill exist and live deletion is approved. Failed blob deletions left rows in place for the next pass.
+- **Rollback and escalation:** Return the component to dry-run or stop its schedule via a reviewed PR if failures repeat; restore only from a verified backup if unintended deletion is suspected, and escalate data-integrity or object-store incidents to the owning team. Production does not install this Job and relies on provider-managed retention.
+- **Recovery verification:** A completed retention pass updates `security_artifact_retention_last_run_failed` to `0` and `security_artifact_retention_last_failed_deletions` to `0`, `AidaArtifactRetentionRunFailed` clears after 5 minutes, and unexpired artifacts plus audit evidence remain intact.
+
 <a id="runbook-policy-report-forwarder-job-failed"></a>
 ### Runbook: PolicyReport forwarder Job failed (`AidaPolicyReportForwarderJobFailed`)
 
@@ -730,7 +1166,7 @@ PolicyReports, source code, or prompts into tickets, logs, or alert annotations.
 ### Runbook: PolicyReport forwarding is stale (`AidaPolicyReportForwarderStale`)
 
 - **Symptom:** `AidaPolicyReportForwarderStale` is firing: the `aida-policy-report-forwarder` CronJob has not recorded a successful completion for more than 20 minutes (four missed 5-minute schedules).
-- **Query:** `time() - max by (namespace) (kube_cronjob_status_last_successful_time{...} or 0 * kube_cronjob_created{...}) > 1200`; check CronJob `suspend`, recent Jobs/events, API health, and kube-state-metrics scrape health.
+- **Query:** `time() - max by (namespace) (kube_cronjob_status_last_successful_time{...} or kube_cronjob_created{...}) > 1200`; check CronJob `suspend`, recent Jobs/events, API health, and kube-state-metrics scrape health.
 - **Likely causes:** CronJob suspended or controller not scheduling, repeated forwarder failures (API down, token expired/rotated, RBAC), network policy issue, or a surface backlog after an API/credential outage. If kube-state-metrics is not scraped, the rule has no series and stays silent.
 - **Safe mitigation:** Restore scheduling/API/credential health using the forwarder failure runbook. Backlog is safe because forwarding is idempotent by report identity and batches up to 100; let scheduled runs drain, or run one sequential manual diagnostic Job from the CronJob while no scheduled run is active, and verify bounded `created/updated/unchanged` JSON summaries. Never print raw reports or tokens.
 - **Rollback and escalation:** Revert a correlated forwarder/token/network change via reviewed PR and secret flow. Escalate API/tenant issues; do not auto-sync production or disable `--strict`.
@@ -799,11 +1235,16 @@ with the forwarder runbooks above and the promotion gate
 
 Follow `postgres-backup-job-failed`, `postgres-backup-stale`, and
 `postgres-backup-pvc-usage-high` above. A successful rerun is not enough: before
-relying on a backup, verify the archive is readable and that the Phase 5 restore
-drill/RPO/RTO approval prerequisites are satisfied. Production uses
-provider-managed backups/PITR, so failures there are escalated to the provider
-and owning team rather than handled by the dev/staging CronJob. Never delete the
-only verified backup, PVC data, or source database while troubleshooting.
+relying on a backup, verify the archive is readable (the backup Job writes and
+verifies a `.sha256` sidecar) and that the restore drill/RPO/RTO approval
+prerequisites are satisfied. The opt-in offsite-copy, scratch restore-drill, and
+artifact-retention components have their own failure/staleness/failed-pass
+runbooks above and are documented in
+[Backup copies, offsite encryption, restore drills, and retention](#backup-offsite-copy).
+Production uses provider-managed backups/PITR, offsite copies, and restore
+tooling, so failures there are escalated to the provider and owning team rather
+than handled by the dev/staging CronJobs. Never delete the only verified
+backup, PVC data, offsite object, or source database while troubleshooting.
 
 ### Production rollback
 
