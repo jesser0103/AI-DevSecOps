@@ -13,6 +13,7 @@ from importlib.metadata import version as package_version
 from typing import cast
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST
 from sqlalchemy import text
@@ -30,6 +31,7 @@ from ..service.metrics import (
 from ..service.ratelimit import SlidingWindowRateLimiter, rate_limit_key
 from ..service.telemetry import configure_telemetry
 from .routes import page_router, router
+from .spa import install_spa
 
 logger = logging.getLogger(__name__)
 _RATE_LIMIT_EXEMPT = frozenset({"/metrics", "/healthz", "/readyz"})
@@ -77,10 +79,10 @@ def create_app(settings: ServiceSettings | None = None) -> FastAPI:
                 provider.shutdown()
 
     application = FastAPI(
-        title="AI DevSecOps Service",
+        title="SentinelChain Service",
         version=_package_version(),
         description=(
-            "Tenant-scoped scan orchestration and evidence service. "
+            "SentinelChain tenant-scoped scan orchestration and evidence service. "
             "The scanner and receipt verifier remain the source of truth."
         ),
         lifespan=lifespan,
@@ -165,6 +167,8 @@ def create_app(settings: ServiceSettings | None = None) -> FastAPI:
 
     application.include_router(router)
     application.include_router(page_router)
+    application.add_middleware(GZipMiddleware, minimum_size=1024)
+    install_spa(application, resolved)
 
     @application.get("/metrics", include_in_schema=False)
     async def metrics(request: Request) -> Response:

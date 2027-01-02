@@ -1,4 +1,4 @@
-# Threat Model — AI DevSecOps
+# Threat Model — SentinelChain
 
 This document describes what the platform protects, where trust boundaries sit,
 and which threats the current implementation addresses or leaves open. It is a

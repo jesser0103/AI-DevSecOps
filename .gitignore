@@ -190,10 +190,9 @@ api-docs/
 site/
 
 # =============================================================================
-# LEGACY NODE.JS (removed but keep ignores for safety)
-# =============================================================================
-
+# Node.js / React frontend
 node_modules/
-package-lock.json
-yarn.lock
+frontend/dist/
+frontend/coverage/
+!frontend/src/lib/
 *.tsbuildinfo

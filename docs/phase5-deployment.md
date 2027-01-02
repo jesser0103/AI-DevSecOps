@@ -19,6 +19,9 @@ docker build -f docker/service.Dockerfile -t aida-service:local .
 
 The image:
 
+- builds the static React/TypeScript SPA in a digest-pinned Node 22 stage with
+  `npm ci` and `npm run build`; copies only `frontend/dist` into the Python
+  runtime image (`/app/frontend/dist`) with no Node.js runtime;
 - uses a digest-pinned Python 3.12 base and a digest-pinned `uv` installer;
 - installs the locked `service` extra without build tools in the runtime layer;
 - runs as UID/GID `65532`; Compose additionally drops all capabilities, enables
@@ -51,6 +54,10 @@ uv run python scripts/compose_smoke.py
 administrator named by `AIDA_ADMIN_SUBJECT` (`demo-admin` by default). Run it
 once. Re-running it fails because the tenant already exists.
 
+The smoke test's browser flow requires a Chromium-based browser on the host.
+Install Chrome, Chromium, or Edge, or set `AIDA_BROWSER_BIN` (or pass
+`--browser`) to its executable path.
+
 The smoke test:
 
 - checks `/healthz` and `/readyz`;
@@ -58,7 +65,20 @@ The smoke test:
 - submits a scan and waits for the worker;
 - confirms the vulnerable fixture is blocked;
 - verifies `evidence_verified` and `/receipts/{job}/verify`;
-- lists and downloads the SARIF artifact.
+- lists and downloads the SARIF artifact;
+- checks the SPA shell, security headers, hashed asset caching, deep-link
+  fallback, and missing-asset `404` under `/app/`;
+- signs in through the local browser exchange, verifies `HttpOnly` cookies,
+  `/api/v1/me/tenants`, and CSRF token lifecycle;
+- confirms the legacy `/dashboard/{tenant}` still renders;
+- exercises a cookie+CSRF member mutation and confirms the audit trail does not
+  leak tokens or CSRF values;
+- confirms logout requires CSRF and clears session/CSRF cookies;
+- drives the built SPA in a headless Chromium-based browser over the Chrome
+  DevTools Protocol (Chrome, Chromium, or Edge auto-discovered; override with
+  `AIDA_BROWSER_BIN` or `--browser`): signs in with the local token, submits a
+  scan from the Scans page, waits for `BLOCK` and verified evidence, clicks
+  Verify evidence, and downloads and validates the SARIF artifact JSON.
 
 Expected output ends with:
 
@@ -87,7 +107,7 @@ docker compose down
 |---------|---------|-------------|
 | `postgres` | PostgreSQL 16 with a healthcheck and persistent `pgdata` volume | internal only |
 | `migrate` | one-shot Alembic migration before API/worker start | none |
-| `api` | FastAPI dashboard and HTTP API | `http://127.0.0.1:${API_PORT:-8080}` |
+| `api` | FastAPI SPA (`/app/`), legacy dashboard, and HTTP API | `http://127.0.0.1:${API_PORT:-8080}` |
 | `worker` | queue consumer and scanner | none; metrics port is internal |
 | `bootstrap` | one-shot tenant and administrator creation | profile `tools` |
 | `ollama` | optional local model runtime | profile `llm`, bound to `127.0.0.1` |
@@ -114,8 +134,12 @@ Model digests are recorded in evidence exactly as in the non-container setup.
 - `.env` is gitignored. Commit only `.env.example`; never commit a real
   `JWT_SECRET` or database URL with credentials.
 - Compose is a local development stack. It uses HTTP, a fixed local PostgreSQL
-  password, and `SESSION_COOKIE_SECURE=false` by default. Terminate TLS and use
-  secret-managed credentials for shared environments.
+  password, `SESSION_COOKIE_SECURE=false` by default, and `DEV_LOGIN=true` from
+  `.env.example` so the local sign-in exchange and smoke test work. Set
+  `DEV_LOGIN=false` and configure OIDC (with client secrets from secret
+  management) for shared environments; the Kubernetes base ConfigMap explicitly
+  disables local dev login. Terminate TLS and use secret-managed credentials for
+  shared environments.
 - The API and worker run with a read-only root filesystem, a small `noexec`
   `/tmp`, `no-new-privileges`, and all Linux capabilities dropped.
 - PostgreSQL is not published to the host. Use `docker compose exec postgres
@@ -141,7 +165,9 @@ The `container` CI job:
   test.
 
 The image scan is separate from the existing repository, dependency, and
-Python-distribution supply-chain jobs.
+Python-distribution supply-chain jobs. The `frontend` CI job runs the locked
+install, TypeScript check, ESLint, Vitest, production build, and production
+dependency audit; `publish-image` depends on it.
 
 Published `main` and version-tag images, Cosign keyless signatures, SBOMs, and
 provenance are documented in

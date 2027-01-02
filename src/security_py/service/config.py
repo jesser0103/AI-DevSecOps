@@ -72,6 +72,7 @@ class ServiceSettings:
     auto_create_schema: bool = False
     session_cookie_name: str = "security_session"
     session_cookie_secure: bool = True
+    frontend_dist: Path = Path("frontend/dist")
     worker_poll_seconds: float = 2.0
     worker_visibility_timeout_seconds: int = 300
     worker_max_attempts: int = 3
@@ -110,6 +111,13 @@ class ServiceSettings:
     llm_timeout_seconds: float = 60.0
     llm_max_files: int = 25
     llm_policy_version: str | None = None
+    oidc_issuer: str | None = None
+    oidc_client_id: str | None = None
+    oidc_client_secret: str | None = None
+    oidc_redirect_url: str | None = None
+    oidc_scopes: str = "openid profile email"
+    oidc_cookie_secret: str | None = None
+    dev_login_enabled: bool = False
 
     @property
     def normalized_database_url(self) -> str:
@@ -151,6 +159,9 @@ class ServiceSettings:
             session_cookie_name=_env("SESSION_COOKIE_NAME", "security_session")
             or "security_session",
             session_cookie_secure=_env_bool("SESSION_COOKIE_SECURE", True),
+            frontend_dist=Path(
+                _env("FRONTEND_DIST", "frontend/dist") or "frontend/dist"
+            ).expanduser(),
             worker_poll_seconds=_env_float("WORKER_POLL_SECONDS", 2.0),
             worker_visibility_timeout_seconds=_env_int("WORKER_VISIBILITY_TIMEOUT_SECONDS", 300),
             worker_max_attempts=_env_int("WORKER_MAX_ATTEMPTS", 3),
@@ -190,6 +201,13 @@ class ServiceSettings:
             llm_timeout_seconds=_env_float("LLM_TIMEOUT_SECONDS", 60.0),
             llm_max_files=_env_int("LLM_MAX_FILES", 25),
             llm_policy_version=_env("LLM_POLICY_VERSION"),
+            oidc_issuer=_env("OIDC_ISSUER") or None,
+            oidc_client_id=_env("OIDC_CLIENT_ID") or None,
+            oidc_client_secret=_env("OIDC_CLIENT_SECRET") or None,
+            oidc_redirect_url=_env("OIDC_REDIRECT_URL") or None,
+            oidc_scopes=_env("OIDC_SCOPES", "openid profile email") or "openid profile email",
+            oidc_cookie_secret=_env("OIDC_COOKIE_SECRET") or None,
+            dev_login_enabled=_env_bool("DEV_LOGIN", False),
         )
         settings.validate()
         return settings
@@ -261,6 +279,42 @@ class ServiceSettings:
             raise ConfigurationError("WORKER_METRICS_ADDRESS must not be blank")
         if not 1 <= self.worker_metrics_port <= 65535:
             raise ConfigurationError("WORKER_METRICS_PORT must be between 1 and 65535")
+        self._validate_oidc()
+
+    @property
+    def oidc_enabled(self) -> bool:
+        """Return whether the Authorization Code + PKCE login routes are active."""
+        return bool(self.oidc_issuer and self.oidc_client_id)
+
+    def oidc_state_key(self) -> str:
+        """Return the key that signs the short-lived OIDC transaction cookie."""
+        if self.jwt_secret:
+            return self.jwt_secret
+        if self.oidc_cookie_secret:
+            return self.oidc_cookie_secret
+        raise ConfigurationError("OIDC transaction cookies require a signing secret")
+
+    def _validate_oidc(self) -> None:
+        if bool(self.oidc_issuer) != bool(self.oidc_client_id):
+            raise ConfigurationError("Configure both OIDC_ISSUER and OIDC_CLIENT_ID")
+        if not self.oidc_issuer:
+            return
+        if not self.oidc_issuer.startswith(("https://", "http://")):
+            raise ConfigurationError("OIDC_ISSUER must be an http(s) URL")
+        if self.oidc_redirect_url and not self.oidc_redirect_url.startswith(
+            ("https://", "http://")
+        ):
+            raise ConfigurationError("OIDC_REDIRECT_URL must be an http(s) URL")
+        if "openid" not in self.oidc_scopes.split():
+            raise ConfigurationError("OIDC_SCOPES must include openid")
+        if self.oidc_client_secret is not None and len(self.oidc_client_secret) < 8:
+            raise ConfigurationError("OIDC_CLIENT_SECRET must be at least 8 characters")
+        if self.jwt_secret is None and (
+            self.oidc_cookie_secret is None or len(self.oidc_cookie_secret) < 32
+        ):
+            raise ConfigurationError(
+                "OIDC_COOKIE_SECRET must be at least 32 characters when JWT_SECRET is not set"
+            )
 
     def resolve_scan_path(self, source_path: str) -> Path:
         """Resolve a repository path and require it to stay under ``scan_root``."""

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "security_py"
 version = "1.0.0"
-description = "Python Security Validator - 3-Layer Security Mesh for AI-DevSecOps"
+description = "SentinelChain - Python security validator and 5-layer security mesh"
 readme = "src/security_py/README.md"
 requires-python = ">=3.12"
 license = {text = "MIT"}

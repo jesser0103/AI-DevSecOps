@@ -1,15 +1,15 @@
 
 <p align="center">
-    <img src="docs/ai-devsecops.png" alt="AI DevSecOps Logo" width="400"/>
+    <img src="docs/sentinelchain-logo.svg" alt="SentinelChain logo" width="720"/>
 </p>
 
-# 🛡️ AI DevSecOps
+# SentinelChain
 
 A **Python 3.12+ Hybrid Governance Platform** combining deterministic security analysis with AI-powered reasoning, persistence, and observability.
 
 ## 🎯 Overview
 
-The AI DevSecOps platform implements a **5-layer security mesh** that protects against both traditional vulnerabilities and AI-specific threats. It combines:
+The SentinelChain platform implements a **5-layer security mesh** that protects against both traditional vulnerabilities and AI-specific threats. It combines:
 - **Deterministic analysis** (AST, regex) for known patterns
 - **AI reasoning** (DeepSeek-R1 via Ollama) for contextual understanding
 - **Persistence** (SQLite SOC Ledger) for audit trails & **Shadow Code detection**
@@ -53,8 +53,8 @@ The AI DevSecOps platform implements a **5-layer security mesh** that protects a
 
 ```bash
 # Clone the repository
-git clone https://github.com/mwill20/AI-DevSecOps.git
-cd AI-DevSecOps
+git clone https://github.com/mwill20/AI-DevSecOps.git sentinelchain
+cd sentinelchain
 
 # Create virtual environment
 python -m venv .venv
@@ -132,8 +132,9 @@ uv run security-service --port 8080
 uv run security-worker
 ```
 
-OpenAPI is at `http://127.0.0.1:8080/docs`; the dashboard is at
-`http://127.0.0.1:8080/dashboard/acme`. Repositories can use an existing
+OpenAPI is at `http://127.0.0.1:8080/docs`; the SPA is at
+`http://127.0.0.1:8080/app/`, and the legacy server-rendered dashboard remains
+at `http://127.0.0.1:8080/dashboard/acme`. Repositories can use an existing
 `source_path` or a `clone_url`; workers clone each queued commit into a
 temporary workspace. For untrusted repositories set `SANDBOX_BACKEND=docker`
 and point `SANDBOX_IMAGE` at a pinned scanner image. Scans accept pipeline-
@@ -162,11 +163,49 @@ docker compose --profile tools run --rm bootstrap
 uv run python scripts/compose_smoke.py
 ```
 
-See [`docs/phase5-deployment.md`](docs/phase5-deployment.md) for image details,
+The smoke test includes a headless-browser SPA flow (submit a scan, observe
+`BLOCK`, verify evidence, download SARIF) and auto-discovers Chrome, Chromium,
+or Edge; set `AIDA_BROWSER_BIN` to override the browser binary. See
+[`docs/phase5-deployment.md`](docs/phase5-deployment.md) for image details,
 security notes, and smoke-test steps. Published `main` and release-tag images
 are digest-addressed, signed with Cosign, and attested with an SBOM and SLSA
 provenance; verification steps are in
 [`docs/phase5-supply-chain.md`](docs/phase5-supply-chain.md).
+
+#### Web console (Phase 7 Slice 1)
+
+The React + TypeScript SPA lives under `frontend/` and is served same-origin by
+the FastAPI workload at `http://127.0.0.1:8080/app/`. The Docker image builds
+the static bundle in a digest-pinned Node 22 builder stage, copies only
+`frontend/dist` into the Python runtime image, and contains no Node.js runtime.
+Build or develop the frontend locally with Node.js 22:
+
+```bash
+cd frontend
+npm ci
+npm run dev          # http://127.0.0.1:5173/app/ proxying /api to :8080
+npm run typecheck
+npm run lint
+npm test
+npm run build
+```
+
+Browser sessions use an `HttpOnly`, `SameSite=Lax` session cookie and a
+double-submit `X-CSRF-Token` header for cookie-authenticated mutations; bearer
+API clients remain CSRF-exempt. Local token sign-in (`POST /api/v1/auth/session`)
+is opt-in: Compose enables it with `DEV_LOGIN=true` in `.env.example` for local
+development and smoke tests, while
+`SECURITY_SERVICE_DEV_LOGIN` defaults to `false` and the Kubernetes base
+ConfigMap explicitly disables it. Configure OIDC Authorization Code + PKCE with
+the `SECURITY_SERVICE_OIDC_*` variables (see `.env.example`); keep client
+secrets in external secret management. For local Compose, issue a short-lived
+token with
+`docker compose exec api security-admin issue-token --tenant demo --subject demo-admin`
+and enter it on the sign-in page, or use OIDC when configured. See
+[`docs/phase7-plan.md`](docs/phase7-plan.md) and
+[`docs/phase7-acceptance.md`](docs/phase7-acceptance.md) for scope, remaining
+work, and local verification evidence. Real cloud production launch remains
+deferred.
 
 #### Kubernetes and GitOps
 
@@ -201,7 +240,14 @@ workflow (`scripts/promote_image_digest.py`), read-only live PolicyReport
 promotion gate (`scripts/check_policy_reports.py`), production readiness
 preflight (`scripts/check_production_readiness.py`), and reviewed digest
 rollback—see [`docs/phase6-operations.md`](docs/phase6-operations.md) and
-[`docs/phase6-acceptance.md`](docs/phase6-acceptance.md).
+[`docs/phase6-acceptance.md`](docs/phase6-acceptance.md). Phase 7 product
+adoption work is in progress: Slice 1 delivers the secure React/TypeScript SPA,
+browser sign-in, cookie/CSRF session auth, audit trail, and read-only overview,
+while GitHub pull-request integration, diff-aware scanning, detection
+expansion, and remaining interactive UI screens are planned. See
+[`docs/phase7-plan.md`](docs/phase7-plan.md) and
+[`docs/phase7-acceptance.md`](docs/phase7-acceptance.md); real cloud production
+launch remains deferred.
 
 ### Example Output
 
@@ -227,7 +273,7 @@ rollback—see [`docs/phase6-operations.md`](docs/phase6-operations.md) and
 ## 📁 Project Structure
 
 ```
-AI-DevSecOps/
+SentinelChain/
 ├── src/security_py/              # Python security engine
 │   ├── core/
 │   │   ├── scan_engine.py        # Layer 1: Pattern matching
@@ -669,5 +715,5 @@ MIT License - see LICENSE file for details.
 
 ---
 
-*AI DevSecOps - Hybrid Governance Platform*  
-*5-Layer AI-DevSecOps Security Mesh with LLM Reasoning*
+*SentinelChain - Hybrid Governance Platform*<br>
+*5-Layer Security Mesh with Evidence Chaining and LLM Reasoning*

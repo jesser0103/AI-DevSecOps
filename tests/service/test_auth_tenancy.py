@@ -42,7 +42,7 @@ async def test_cross_tenant_access_is_404(service: ServiceContext) -> None:
     assert response.status_code == 404
 
 
-async def test_dashboard_cookie_is_read_only(service: ServiceContext) -> None:
+async def test_dashboard_cookie_authenticates_read_api(service: ServiceContext) -> None:
     token = service.token("dev-user")
     response = await service.client.post("/api/v1/auth/session", json={"token": token})
     assert response.status_code == 200, response.text
@@ -53,9 +53,11 @@ async def test_dashboard_cookie_is_read_only(service: ServiceContext) -> None:
     assert page.status_code == 200
     assert service.tenant in page.text
 
-    # The cookie is deliberately not accepted on mutating/API routes.
+    # The browser session cookie authenticates safe API reads; mutations also
+    # require the CSRF header (covered in test_spa_auth.py).
     api = await service.client.get(f"/api/v1/tenants/{service.tenant}/scans")
-    assert api.status_code == 401
+    assert api.status_code == 200, api.text
+    assert api.json()["items"] == []
 
 
 async def test_role_permission_matrix() -> None:

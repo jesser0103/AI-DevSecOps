@@ -1,8 +1,9 @@
-"""CSRF protection for the server-rendered dashboard.
+"""CSRF protection for browser-authenticated routes.
 
-API mutations use bearer tokens and are not vulnerable to browser form CSRF.
-The dashboard member forms use a double-submit cookie: the token is stored in an
-HttpOnly, SameSite=Lax cookie and echoed in a hidden form field.
+Bearer-token API calls are not vulnerable to browser CSRF. Browser requests
+authenticated by the HttpOnly session cookie use a double-submit token stored
+in a second HttpOnly cookie: the legacy dashboard echoes it in a hidden form
+field and the SPA echoes it in the ``X-CSRF-Token`` request header.
 """
 
 from __future__ import annotations
@@ -14,6 +15,9 @@ from fastapi import HTTPException, status
 from starlette.requests import Request
 
 from ..service.config import ServiceSettings
+
+CSRF_HEADER = "X-CSRF-Token"
+COOKIE_MAX_AGE_SECONDS = 86_400
 
 
 def cookie_name(settings: ServiceSettings) -> str:
@@ -38,9 +42,7 @@ def parse_form(body: bytes) -> dict[str, str]:
     return {key: items[0] for key, items in values.items() if items}
 
 
-def verify(request: Request, body: bytes, settings: ServiceSettings) -> None:
-    expected = request.cookies.get(cookie_name(settings))
-    provided = parse_form(body).get("csrf_token")
+def _verify_tokens(expected: str | None, provided: str | None) -> None:
     if not expected or not provided or not secrets.compare_digest(expected, provided):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -48,4 +50,28 @@ def verify(request: Request, body: bytes, settings: ServiceSettings) -> None:
         )
 
 
-__all__ = ["cookie_name", "issue_token", "parse_form", "verify"]
+def verify(request: Request, body: bytes, settings: ServiceSettings) -> None:
+    """Validate a legacy dashboard form submission."""
+    _verify_tokens(
+        request.cookies.get(cookie_name(settings)),
+        parse_form(body).get("csrf_token"),
+    )
+
+
+def verify_header(request: Request, settings: ServiceSettings) -> None:
+    """Validate the CSRF header used by the SPA and cookie API calls."""
+    _verify_tokens(
+        request.cookies.get(cookie_name(settings)),
+        request.headers.get(CSRF_HEADER),
+    )
+
+
+__all__ = [
+    "COOKIE_MAX_AGE_SECONDS",
+    "CSRF_HEADER",
+    "cookie_name",
+    "issue_token",
+    "parse_form",
+    "verify",
+    "verify_header",
+]

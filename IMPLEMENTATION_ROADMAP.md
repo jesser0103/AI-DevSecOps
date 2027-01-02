@@ -1,8 +1,8 @@
-# AI DevSecOps Implementation Roadmap
+# SentinelChain Implementation Roadmap
 
 ## Purpose
 
-Turn the current Python security-scanner prototype into a trustworthy AI DevSecOps
+Turn the current Python security-scanner prototype into a trustworthy SentinelChain
 security gate. The product should answer one question for every change:
 
 > Can this exact source change, artifact, and deployment be trusted—and what
@@ -701,6 +701,43 @@ manual. Work items 3-5 (observability/alert delivery + Argo CD alerts,
 backup/DR/retention, and edge/scale) are still planned and have not been
 implemented or accepted.
 
+## Phase 7 - Product Adoption and Developer Workflow
+
+**Goal:** Turn the usable service into a day-to-day product: a secure
+React/TypeScript SPA served by FastAPI, browser sign-in, GitHub pull-request
+checks, diff-aware decisions, broader detection coverage, and multi-replica
+readiness. Real cloud production launch remains deferred and operator-owned.
+
+**Status (2026-12-29):** In progress. Work item 1 Slice 1 (secure
+React/TypeScript SPA delivery at `/app/`, local/OIDC sign-in, cookie+CSRF
+session auth, audit storage/view, and the read-only overview shell) is
+implemented and locally verified; interactive management screens and work items
+2–5 remain planned. See [`docs/phase7-plan.md`](docs/phase7-plan.md) for the
+full work items, locked architecture decisions, acceptance criteria, and
+explicit exclusions, and [`docs/phase7-acceptance.md`](docs/phase7-acceptance.md)
+for recorded Slice 1 evidence.
+
+Work items:
+
+1. Browser authentication and React/TypeScript SPA built with Vite and served
+   same-origin by FastAPI (`/app/`), with OIDC PKCE, HttpOnly session cookies,
+   CSRF protection, CSP, and scan/triage/override/evidence/policy/member UI
+   (Slice 1: sign-in, overview/audit, secure delivery; management screens
+   remaining).
+2. GitHub App pull-request integration with signed webhooks, repository
+   mapping, scans at the PR head SHA, and check-run annotations.
+3. Diff-aware scanning and baselines that classify introduced, pre-existing,
+   and resolved findings without silently treating unknown bases as clean.
+4. Infrastructure-as-code and dependency detection coverage with offline
+   fixtures, SARIF mappings, and updated benchmark evidence.
+5. Shared multi-replica rate-limit/revocation state plus load/soak and scaling
+   guidance.
+
+Out of scope: real cloud production provisioning, auto-sync or auto-merge for
+production/enforcement, rewriting the Python service in Node.js, runtime
+agents, and LLM-approved high-risk changes. Production and
+`aida-policies-enforce` remain manually synced.
+
 ## Suggested Repository Layout
 
 ```text
@@ -745,6 +782,8 @@ tests/
 6. Phase 5: Docker Compose, Helm/Argo CD, Kubernetes, Kyverno.
 7. Phase 6: automated PolicyReport forwarding, promotion gates, alerting and
    runbooks, backup/restore/retention, and edge rate-limit hardening.
+8. Phase 7: React/TypeScript SPA and sign-in, GitHub PR gate, diff-aware
+   scanning, IaC/dependency coverage, and multi-replica readiness.
 
 ## References
 

@@ -103,7 +103,7 @@ async def _dispatch(args: argparse.Namespace) -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="AI DevSecOps service administration")
+    parser = argparse.ArgumentParser(description="SentinelChain service administration")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("init-db", help="Create or upgrade the service schema")

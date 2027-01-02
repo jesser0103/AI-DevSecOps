@@ -4,7 +4,7 @@ metadata:
   name: ai-devsecops
   namespace: argocd
 spec:
-  description: AI DevSecOps service, environment overlays, and admission policies
+  description: SentinelChain service, environment overlays, and admission policies
   sourceRepos:
     - https://github.com/jesser0103/AI-DevSecOps.git
   destinations:

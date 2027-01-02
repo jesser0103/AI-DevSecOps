@@ -51,7 +51,7 @@ async def _run(settings: ServiceSettings, *, once: bool, worker_id: str | None) 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run the AI DevSecOps scan worker")
+    parser = argparse.ArgumentParser(description="Run the SentinelChain scan worker")
     parser.add_argument("--once", action="store_true", help="Process at most one job")
     parser.add_argument("--worker-id", default=None)
     parser.add_argument("--log-level", default="INFO")

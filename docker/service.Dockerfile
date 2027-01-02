@@ -5,6 +5,20 @@
 # The Python base, uv installer, and PostgreSQL image used by Compose are
 # digest-pinned. Update the digests deliberately and re-run the image scan.
 
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS frontend-builder
+
+WORKDIR /frontend
+
+# Install locked frontend dependencies first for layer caching. The Node image
+# is build-time only; the runtime stage receives static files, not Node.js.
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY frontend/index.html frontend/tsconfig.json frontend/vite.config.ts ./
+COPY frontend/public ./public
+COPY frontend/src ./src
+RUN npm run build
+
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.9.29@sha256:db9370c2b0b837c74f454bea914343da9f29232035aa7632a1b14dc03add9edb /uv /uvx /bin/
@@ -27,7 +41,7 @@ FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0
 ARG UID=65532
 ARG GID=65532
 
-LABEL org.opencontainers.image.title="AI DevSecOps service" \
+LABEL org.opencontainers.image.title="SentinelChain service" \
       org.opencontainers.image.description="Tenant-scoped scan API and worker" \
       org.opencontainers.image.source="https://github.com/jesser0103/AI-DevSecOps" \
       org.opencontainers.image.licenses="MIT"
@@ -36,6 +50,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:${PATH}" \
     HOME=/home/aida \
+    SECURITY_SERVICE_FRONTEND_DIST=/app/frontend/dist \
     SECURITY_SERVICE_SCAN_ROOT=/data/checkouts \
     SECURITY_SERVICE_ARTIFACT_ROOT=/data/artifacts \
     SECURITY_SERVICE_WORKSPACE_ROOT=/data/workspaces
@@ -66,6 +81,7 @@ RUN install -d /usr/share/postgresql-common/pgdg \
 WORKDIR /app
 
 COPY --from=builder --chown=${UID}:${GID} /app/.venv /app/.venv
+COPY --from=frontend-builder --chown=${UID}:${GID} /frontend/dist /app/frontend/dist
 COPY --chown=${UID}:${GID} pyproject.toml uv.lock /app/
 COPY --chown=${UID}:${GID} scripts/forward_policy_reports.py /app/scripts/forward_policy_reports.py
 

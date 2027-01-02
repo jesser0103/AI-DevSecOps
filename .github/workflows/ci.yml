@@ -71,6 +71,38 @@ jobs:
             --cov=security_py \
             --cov-report=term-missing
 
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "22.18.0"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install locked frontend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Check frontend types
+        run: npm run typecheck
+
+      - name: Lint frontend
+        run: npm run lint
+
+      - name: Test frontend
+        run: npm test
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Audit production frontend dependencies
+        run: npm audit --omit=dev --audit-level=high
+
   service:
     runs-on: ubuntu-latest
     permissions:
@@ -323,7 +355,7 @@ jobs:
         run: kyverno test deploy/kyverno/tests --require-tests
 
   publish-image:
-    needs: [quality, service, custom-scan, supply-chain, container, manifests]
+    needs: [quality, frontend, service, custom-scan, supply-chain, container, manifests]
     # Feature branches and pull requests use the container job only. A manual
     # dispatch may republish main, but it cannot publish from a feature branch.
     if: >-
