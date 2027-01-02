@@ -246,8 +246,16 @@ All variables use the `SECURITY_SERVICE_` prefix.
 | `JWT_ALGORITHMS` | inferred | Comma-separated allowlist; defaults to `HS256` for a shared secret, `RS256` for JWKS |
 | `SCAN_ROOT` | `.` | Every repository path must resolve inside this directory |
 | `AUTO_CREATE_SCHEMA` | `false` | Applies pending Alembic migrations on API startup. Prefer `security-admin migrate` before deployment |
-| `SESSION_COOKIE_NAME` | `security_session` | Dashboard cookie name |
+| `SESSION_COOKIE_NAME` | `security_session` | Browser session cookie name |
 | `SESSION_COOKIE_SECURE` | `true` | Set `false` only for local HTTP |
+| `FRONTEND_DIST` | `frontend/dist` | Built SPA bundle directory served under `/app/`; `/app/frontend/dist` in the container image |
+| `DEV_LOGIN` | `false` | Enables local token-to-session exchange at `POST /api/v1/auth/session`; keep false outside local development |
+| `OIDC_ISSUER` | — | OIDC issuer URL; set together with `OIDC_CLIENT_ID` to enable browser OIDC sign-in |
+| `OIDC_CLIENT_ID` | — | OIDC client ID; required with `OIDC_ISSUER` |
+| `OIDC_CLIENT_SECRET` | — | Optional OIDC client secret (at least 8 characters when set); inject from secret management |
+| `OIDC_REDIRECT_URL` | request origin + `/api/v1/auth/oidc/callback` | OIDC callback URL registered with the provider |
+| `OIDC_SCOPES` | `openid profile email` | Space-separated scopes; must include `openid` |
+| `OIDC_COOKIE_SECRET` | — | Optional at least 32-character key for OIDC transaction cookies when `JWT_SECRET` is not set |
 | `WORKER_POLL_SECONDS` | `2.0` | Idle poll interval |
 | `WORKER_VISIBILITY_TIMEOUT_SECONDS` | `300` | A `running` lock older than this is recovered |
 | `WORKER_MAX_ATTEMPTS` | `3` | Attempts before a job is marked `failed` |
@@ -329,26 +337,60 @@ that would remove or demote the last administrator with `409`, so a tenant can
 never lock itself out. The admin CLI (`add-member`) remains available for
 bootstrap and break-glass operations.
 
-### Browser dashboard session
+### Browser sign-in, SPA, and sessions
 
-`POST /api/v1/auth/session` accepts a bearer token and sets an `HttpOnly`,
-`SameSite=Lax` cookie. The cookie is accepted **only** by the HTML dashboard
-routes. API routes and all scan, finding, and override mutations require a
-bearer token, so a stolen cookie cannot submit scans or change findings.
-Dashboard member forms are the only cookie-authenticated mutations and require
-the CSRF token described below.
+The built React/TypeScript SPA is served same-origin at `/app/`; `/app` redirects
+to `/app/`, unknown extensionless paths fall back to `index.html`, hashed assets
+are cached immutably, and `index.html` is `no-store`. API, docs, metrics, health,
+and the legacy `/dashboard/{tenant}` routes are not intercepted. If the bundle
+is absent, `/app/` returns `503` with `{"detail":"Frontend bundle is not built"}`.
 
-Administrators also get member-management forms on the dashboard. Those forms
-use a double-submit CSRF token: a random token is stored in a second
-`HttpOnly`, `SameSite=Lax` cookie scoped to the dashboard path and echoed in a
-hidden form field. A cross-site request cannot read the cookie, so it cannot
-produce a matching token. Invalid or missing tokens return `403`.
+Browser authentication uses an `HttpOnly`, `SameSite=Lax` session cookie with
+path `/` (`Secure` controlled by `SESSION_COOKIE_SECURE`). There are two ways to
+obtain it:
+
+- **Local development exchange:** when `DEV_LOGIN=true`,
+  `POST /api/v1/auth/session` accepts a signed token and sets the session
+  cookie. It returns `404` when local sign-in is disabled.
+- **OIDC Authorization Code + PKCE:** when `OIDC_ISSUER` and `OIDC_CLIENT_ID`
+  are set, `/api/v1/auth/oidc/login` starts Authorization Code + PKCE with a
+  short-lived signed transaction cookie, state, and nonce; the callback
+  exchanges the code server-side, verifies the ID token, sets the session
+  cookie, and redirects to `/app/`. Provider tokens and client secrets never
+  reach browser JavaScript, URLs, logs, or API errors. Failures redirect to
+  `/app/sign-in?error=<allowlisted-code>` with `Cache-Control: no-store`.
+
+The session cookie and bearer tokens are both accepted on JSON API routes.
+Cookie-authenticated mutating requests must send `X-CSRF-Token` matching the
+double-submit CSRF cookie; missing or mismatched values return `403`. Bearer
+API clients are CSRF-exempt. `GET /api/v1/auth/csrf` returns the token in JSON
+and sets the `HttpOnly` CSRF cookie at path `/` (with `Cache-Control: no-store`).
+Legacy dashboard member forms continue to use a hidden form field with the same
+double-submit cookie. `POST /api/v1/auth/session` remains exempt from the CSRF
+header and clears any stale CSRF cookie when the session is replaced.
+
+`GET /api/v1/auth/config` reports which sign-in methods are enabled without
+returning secrets, and `GET /api/v1/me/tenants` lists the caller's tenant
+memberships and roles. `POST /api/v1/auth/logout` revokes the token when
+possible and clears the session and CSRF cookies; cookie-authenticated logout
+requires the CSRF header, while bearer logout does not.
 
 ```bash
 curl -s -X POST http://127.0.0.1:8080/api/v1/auth/session \
   -H 'content-type: application/json' \
   -d '{"token":"<jwt>"}'
 ```
+
+### Audit trail
+
+Security-relevant mutations are appended to the `audit_events` table (Alembic
+revision `a8e1c0d44b17`): sign-in/sign-out, member and role changes, finding
+triage, and override create/revoke. Detail maps are sanitized to small scalar
+values and omit credential-like keys (`token`, `secret`, `password`,
+`authorization`, `cookie`, `verifier`, `code`). Tenant members with
+`dashboard:read` can query `GET /api/v1/tenants/{tenant}/audit` with pagination
+and an optional `action` filter; results include tenant events plus `auth.*`
+events for current tenant members.
 
 ### Token revocation and logout
 
@@ -394,10 +436,17 @@ memory without limit.
 | Method | Path | Permission |
 |--------|------|------------|
 | `GET` | `/healthz`, `/readyz` | none |
-| `POST` | `/api/v1/auth/session` | valid token |
-| `POST` | `/api/v1/auth/revoke` | valid token |
-| `POST` | `/api/v1/auth/logout` | dashboard cookie or valid token |
-| `GET` | `/api/v1/me` | valid token |
+| `GET` | `/app/` | none (static SPA; `503` when not built) |
+| `GET` | `/api/v1/auth/config` | none (sign-in method flags, no secrets) |
+| `POST` | `/api/v1/auth/session` | valid token, only when `DEV_LOGIN=true` |
+| `GET` | `/api/v1/auth/oidc/login` | none, only when OIDC is configured |
+| `GET` | `/api/v1/auth/oidc/callback` | none (state/nonce protected) |
+| `GET` | `/api/v1/auth/csrf` | session cookie or valid token |
+| `POST` | `/api/v1/auth/revoke` | valid token (cookie mutation requires CSRF) |
+| `POST` | `/api/v1/auth/logout` | session cookie + CSRF or valid token |
+| `GET` | `/api/v1/me` | valid token or session cookie |
+| `GET` | `/api/v1/me/tenants` | valid token or session cookie |
+| `GET` | `/api/v1/tenants/{tenant}/audit` | `dashboard:read` |
 | `GET` | `/api/v1/tenants/{tenant}/repositories` | `scan:read` |
 | `POST` | `/api/v1/tenants/{tenant}/repositories` | `repository:manage` |
 | `GET` / `POST` | `/api/v1/tenants/{tenant}/members` | `member:manage` |

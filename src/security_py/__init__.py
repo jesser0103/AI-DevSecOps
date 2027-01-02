@@ -1,7 +1,7 @@
 """
 Security Standards Validator - Python 3.12+ Native Implementation
 
-A 5-layer security mesh for AI-DevSecOps:
+A 5-layer security mesh for SentinelChain:
 - Layer 1: Deterministic Pattern Matching (OWASP LLM patterns)
 - Layer 2: Semantic AST Analysis (Taint tracking)
 - Layer 3: Operational Guardrails (Shell command protection)

@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,10 +22,12 @@ from ..service.artifacts import (
     artifact_storage_key,
     digest_bytes,
 )
-from ..service.config import ScanPathError
+from ..service.audit import record_audit
+from ..service.config import ScanPathError, ServiceSettings
 from ..service.evidence import canonical_digest, verify_scan_evidence
 from ..service.models import (
     Artifact,
+    AuditEvent,
     Evidence,
     Finding,
     Membership,
@@ -40,7 +42,7 @@ from ..service.queue import CancellationError, cancel_scan_job, enqueue_scan
 from ..service.rbac import Permission, Role
 from ..service.revocation import RevocationError, revoke_principal
 from ..service.workspace import InvalidCloneUrlError, validate_clone_url
-from . import csrf
+from . import csrf, oidc
 from .deps import (
     ArtifactStoreDep,
     DashboardPrincipalDep,
@@ -56,7 +58,10 @@ from .deps import (
 )
 from .schemas import (
     ArtifactResponse,
+    AuditEventResponse,
+    AuthConfigResponse,
     BlockingFinding,
+    CsrfResponse,
     DashboardResponse,
     EvidenceSummary,
     ExpiringOverride,
@@ -88,6 +93,7 @@ from .schemas import (
     ScanCreate,
     ScanJobResponse,
     SessionRequest,
+    TenantMembershipResponse,
     VerifyResponse,
 )
 
@@ -125,6 +131,57 @@ DashboardRead = Annotated[TenantAccess, Depends(require_permission(Permission.DA
 # --------------------------------------------------------------------------- #
 
 
+def _apply_session_cookie(
+    response: Response,
+    settings: ServiceSettings,
+    token: str,
+    expires_at: object,
+) -> None:
+    max_age = 3600
+    if isinstance(expires_at, (int, float)):
+        remaining = int(float(expires_at) - datetime.now(UTC).timestamp())
+        max_age = max(60, min(remaining, 86_400))
+    response.set_cookie(
+        settings.session_cookie_name,
+        token,
+        max_age=max_age,
+        httponly=True,
+        secure=settings.session_cookie_secure,
+        samesite="lax",
+        path="/",
+    )
+    response.delete_cookie(csrf.cookie_name(settings), path="/")
+
+
+def _clear_oidc_txn(response: Response, settings: ServiceSettings) -> None:
+    response.delete_cookie(oidc.txn_cookie_name(settings), path="/")
+
+
+def _spa_error(code: str) -> RedirectResponse:
+    allowed = {
+        "invalid_state",
+        "invalid_nonce",
+        "invalid_token",
+        "oidc_denied",
+        "oidc_unavailable",
+    }
+    safe = code if code in allowed else "oidc_unavailable"
+    return RedirectResponse(
+        url=f"/app/sign-in?error={safe}",
+        status_code=302,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/auth/config", response_model=AuthConfigResponse)
+async def auth_config(settings: SettingsDep) -> AuthConfigResponse:
+    """Tell the SPA which sign-in methods are enabled. No secrets are returned."""
+    return AuthConfigResponse(
+        oidc_enabled=settings.oidc_enabled,
+        dev_login_enabled=settings.dev_login_enabled,
+    )
+
+
 @router.post("/auth/session", response_model=MeResponse)
 async def create_session(
     payload: SessionRequest,
@@ -132,23 +189,126 @@ async def create_session(
     settings: SettingsDep,
     session: SessionDep,
 ) -> MeResponse:
-    """Exchange a bearer token for the read-only dashboard cookie."""
+    """Exchange a bearer token for the browser session cookie."""
+    if not settings.dev_login_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Local sign-in is disabled",
+        )
     principal = await principal_from_token(payload.token, settings, session)
-    expires_at = principal.claims.get("exp")
-    max_age = 3600
-    if isinstance(expires_at, (int, float)):
-        remaining = int(float(expires_at) - datetime.now(UTC).timestamp())
-        max_age = max(60, min(remaining, 86_400))
-    response.set_cookie(
-        settings.session_cookie_name,
-        payload.token,
-        max_age=max_age,
+    await record_audit(
+        session,
+        actor=principal.subject,
+        action="auth.sign_in",
+        resource_type="session",
+        detail={"method": "local"},
+    )
+    await session.commit()
+    _apply_session_cookie(response, settings, payload.token, principal.claims.get("exp"))
+    return MeResponse(subject=principal.subject, email=principal.email)
+
+
+@router.get("/auth/oidc/login", response_class=RedirectResponse)
+async def oidc_login(request: Request, settings: SettingsDep) -> RedirectResponse:
+    """Start Authorization Code + PKCE. The provider token never reaches the SPA."""
+    if not settings.oidc_enabled:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="OIDC is not configured")
+    client = oidc.open_client(request)
+    try:
+        try:
+            redirect, txn = await oidc.start_login(request, settings, client)
+        except oidc.OidcError:
+            return _spa_error("oidc_unavailable")
+    finally:
+        await client.aclose()
+    redirect.set_cookie(
+        oidc.txn_cookie_name(settings),
+        txn,
+        max_age=oidc.TXN_MAX_AGE_SECONDS,
         httponly=True,
         secure=settings.session_cookie_secure,
         samesite="lax",
         path="/",
     )
-    return MeResponse(subject=principal.subject, email=principal.email)
+    redirect.headers["Cache-Control"] = "no-store"
+    return redirect
+
+
+@router.get("/auth/oidc/callback", response_class=RedirectResponse)
+async def oidc_callback(
+    request: Request,
+    settings: SettingsDep,
+    session: SessionDep,
+) -> RedirectResponse:
+    """Finish the code exchange and set the HttpOnly service session cookie."""
+    if not settings.oidc_enabled:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="OIDC is not configured")
+    client = oidc.open_client(request)
+    try:
+        try:
+            login = await oidc.finish_login(request, settings, client)
+        except oidc.OidcError as exc:
+            failure = _spa_error(exc.code)
+            _clear_oidc_txn(failure, settings)
+            return failure
+    finally:
+        await client.aclose()
+    await record_audit(
+        session,
+        actor=login.subject,
+        action="auth.sign_in",
+        resource_type="session",
+        detail={"method": "oidc"},
+    )
+    await session.commit()
+    redirect = RedirectResponse(
+        url="/app/",
+        status_code=302,
+        headers={"Cache-Control": "no-store"},
+    )
+    _apply_session_cookie(redirect, settings, login.token, login.expires_at)
+    _clear_oidc_txn(redirect, settings)
+    return redirect
+
+
+@router.get("/auth/csrf", response_model=CsrfResponse)
+async def get_csrf_token(
+    request: Request,
+    response: Response,
+    _principal: DashboardPrincipalDep,
+    settings: SettingsDep,
+) -> CsrfResponse:
+    """Issue a CSRF token bound to the browser's session cookie."""
+    token, issue_cookie = csrf.issue_token(request, settings)
+    if issue_cookie:
+        response.set_cookie(
+            csrf.cookie_name(settings),
+            token,
+            max_age=csrf.COOKIE_MAX_AGE_SECONDS,
+            httponly=True,
+            secure=settings.session_cookie_secure,
+            samesite="lax",
+            path="/",
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return CsrfResponse(csrf_token=token)
+
+
+@router.get("/me/tenants", response_model=list[TenantMembershipResponse])
+async def list_my_tenants(
+    principal: PrincipalDep,
+    session: SessionDep,
+) -> list[TenantMembershipResponse]:
+    """List tenants the authenticated subject belongs to."""
+    rows = (
+        await session.execute(
+            select(Tenant.slug, Tenant.name, Membership.role)
+            .join(Membership, Membership.tenant_id == Tenant.id)
+            .where(Membership.subject == principal.subject)
+            .order_by(Tenant.slug)
+        )
+    ).all()
+    return [TenantMembershipResponse(slug=slug, name=name, role=role) for slug, name, role in rows]
 
 
 @router.post("/auth/revoke", status_code=status.HTTP_204_NO_CONTENT)
@@ -167,24 +327,43 @@ async def revoke_token(
             detail=str(exc),
         ) from exc
     response.delete_cookie(settings.session_cookie_name, path="/")
+    response.delete_cookie(csrf.cookie_name(settings), path="/")
     response.status_code = status.HTTP_204_NO_CONTENT
     return response
 
 
 @router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
 async def logout(
+    request: Request,
     response: Response,
     principal: DashboardPrincipalDep,
     session: SessionDep,
     settings: SettingsDep,
 ) -> Response:
-    """Revoke the current token when possible and clear the dashboard cookie."""
+    """Revoke the current token when possible and clear browser cookies.
+
+    Cookie-authenticated logout requires the SPA CSRF header; a bearer-token
+    caller is already protected from browser CSRF.
+    """
+    authorization = request.headers.get("authorization", "")
+    if not authorization.lower().startswith("bearer "):
+        csrf.verify_header(request, settings)
     try:
         await revoke_principal(session, principal)
     except RevocationError:
-        # Tokens without a jti cannot be revoked, but the cookie is still cleared.
+        # Tokens without a jti cannot be revoked, but the cookies are still cleared.
         pass
+    method = "bearer" if authorization.lower().startswith("bearer ") else "browser"
+    await record_audit(
+        session,
+        actor=principal.subject,
+        action="auth.sign_out",
+        resource_type="session",
+        detail={"method": method},
+    )
+    await session.commit()
     response.delete_cookie(settings.session_cookie_name, path="/")
+    response.delete_cookie(csrf.cookie_name(settings), path="/")
     response.status_code = status.HTTP_204_NO_CONTENT
     return response
 
@@ -339,7 +518,17 @@ async def _upsert_membership(
             )
         ):
             raise LastAdministratorError
+        previous_role = existing.role
         existing.role = role.value
+        await record_audit(
+            session,
+            actor=access.subject,
+            action="member.updated",
+            resource_type="member",
+            resource_id=str(existing.id),
+            tenant_id=access.tenant.id,
+            detail={"subject": subject, "role": role.value, "previous_role": previous_role},
+        )
         await session.commit()
         await session.refresh(existing)
         return existing, False
@@ -351,6 +540,16 @@ async def _upsert_membership(
     )
     session.add(membership)
     try:
+        await session.flush()
+        await record_audit(
+            session,
+            actor=access.subject,
+            action="member.created",
+            resource_type="member",
+            resource_id=str(membership.id),
+            tenant_id=access.tenant.id,
+            detail={"subject": subject, "role": role.value},
+        )
         await session.commit()
     except IntegrityError:
         await session.rollback()
@@ -394,7 +593,21 @@ async def _change_member_role(
         )
     ):
         raise LastAdministratorError
+    previous_role = membership.role
     membership.role = role.value
+    await record_audit(
+        session,
+        actor=access.subject,
+        action="member.updated",
+        resource_type="member",
+        resource_id=str(membership.id),
+        tenant_id=access.tenant.id,
+        detail={
+            "subject": membership.subject,
+            "role": role.value,
+            "previous_role": previous_role,
+        },
+    )
     await session.commit()
     await session.refresh(membership)
     return membership
@@ -411,7 +624,19 @@ async def _delete_member(
         session, tenant_id=access.tenant.id, excluding=membership
     ):
         raise LastAdministratorError
+    member_id_text = str(membership.id)
+    member_subject = membership.subject
+    member_role = membership.role
     await session.delete(membership)
+    await record_audit(
+        session,
+        actor=access.subject,
+        action="member.deleted",
+        resource_type="member",
+        resource_id=member_id_text,
+        tenant_id=access.tenant.id,
+        detail={"subject": member_subject, "role": member_role},
+    )
     await session.commit()
 
 
@@ -771,10 +996,13 @@ async def list_findings(
     severity: str | None = Query(default=None, max_length=20),
     finding_status: str | None = Query(default=None, alias="status", max_length=20),
     remediation_status: str | None = Query(default=None, max_length=20),
+    scan_job_id: Annotated[uuid.UUID | None, Query()] = None,
     limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
     offset: int = Query(default=0, ge=0),
 ) -> Page[FindingResponse]:
     filters: list[Any] = []
+    if scan_job_id is not None:
+        filters.append(Finding.scan_job_id == scan_job_id)
     if repository is not None:
         repo = await resolve_repository(session, access, repository)
         filters.append(Finding.repository_id == repo.id)
@@ -809,6 +1037,31 @@ async def list_findings(
     return Page.build(items, total=int(total or 0), limit=limit, offset=offset)
 
 
+@router.get(
+    "/tenants/{tenant}/findings/{finding_id}",
+    response_model=FindingResponse,
+)
+async def get_finding(
+    finding_id: uuid.UUID,
+    session: SessionDep,
+    access: FindingRead,
+) -> FindingResponse:
+    row = (
+        await session.execute(
+            _finding_rows_statement(access.tenant.id).where(Finding.id == finding_id)
+        )
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found")
+    finding, commit_sha, receipt_id, slug = row
+    return _finding_response(
+        finding,
+        repository=slug,
+        commit_sha=commit_sha,
+        receipt_id=receipt_id,
+    )
+
+
 @router.patch(
     "/tenants/{tenant}/findings/{finding_id}",
     response_model=FindingResponse,
@@ -828,7 +1081,24 @@ async def update_finding(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found")
 
     finding, commit_sha, receipt_id, slug = row
+    previous_status = finding.remediation_status
     finding.remediation_status = payload.remediation_status
+    detail: dict[str, Any] = {
+        "rule_id": finding.rule_id,
+        "remediation_status": payload.remediation_status,
+        "previous_status": previous_status,
+    }
+    if payload.note:
+        detail["note"] = payload.note
+    await record_audit(
+        session,
+        actor=access.subject,
+        action="finding.triaged",
+        resource_type="finding",
+        resource_id=str(finding.id),
+        tenant_id=access.tenant.id,
+        detail=detail,
+    )
     await session.commit()
     return _finding_response(
         finding,
@@ -914,6 +1184,20 @@ async def create_override(
         created_by=access.subject,
     )
     session.add(override)
+    await session.flush()
+    await record_audit(
+        session,
+        actor=access.subject,
+        action="override.created",
+        resource_type="override",
+        resource_id=str(override.id),
+        tenant_id=access.tenant.id,
+        detail={
+            "rule_id": override.rule_id,
+            "ticket": override.ticket,
+            "repository": payload.repository,
+        },
+    )
     await session.commit()
     await session.refresh(override)
     slugs = await _repository_slugs(session, access)
@@ -939,6 +1223,15 @@ async def revoke_override(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Override not found")
     if override.revoked_at is None:
         override.revoked_at = utcnow()
+        await record_audit(
+            session,
+            actor=access.subject,
+            action="override.revoked",
+            resource_type="override",
+            resource_id=str(override.id),
+            tenant_id=access.tenant.id,
+            detail={"rule_id": override.rule_id, "ticket": override.ticket},
+        )
         await session.commit()
     slugs = await _repository_slugs(session, access)
     return _override_response(override, slugs)
@@ -1745,6 +2038,49 @@ async def _build_dashboard(
     )
 
 
+@router.get("/tenants/{tenant}/audit", response_model=Page[AuditEventResponse])
+async def list_audit_events(
+    session: SessionDep,
+    access: DashboardRead,
+    action: str | None = Query(default=None, max_length=64, pattern=r"^[a-z0-9._]+$"),
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    offset: int = Query(default=0, ge=0),
+) -> Page[AuditEventResponse]:
+    """Return tenant mutations plus sign-in events for current members."""
+    member_subjects = select(Membership.subject).where(Membership.tenant_id == access.tenant.id)
+    condition = or_(
+        AuditEvent.tenant_id == access.tenant.id,
+        and_(
+            AuditEvent.tenant_id.is_(None),
+            AuditEvent.action.like("auth.%"),
+            AuditEvent.actor.in_(member_subjects),
+        ),
+    )
+    if action is not None:
+        condition = and_(condition, AuditEvent.action == action)
+    total = await session.scalar(select(func.count()).select_from(AuditEvent).where(condition))
+    rows = await session.scalars(
+        select(AuditEvent)
+        .where(condition)
+        .order_by(AuditEvent.created_at.desc(), AuditEvent.id)
+        .limit(limit)
+        .offset(offset)
+    )
+    items = [
+        AuditEventResponse(
+            id=event.id,
+            actor=event.actor,
+            action=event.action,
+            resource_type=event.resource_type,
+            resource_id=event.resource_id,
+            detail=dict(event.detail or {}),
+            created_at=event.created_at,
+        )
+        for event in rows
+    ]
+    return Page.build(items, total=int(total or 0), limit=limit, offset=offset)
+
+
 @router.get("/tenants/{tenant}/dashboard", response_model=DashboardResponse)
 async def get_dashboard(
     session: SessionDep,
@@ -1802,11 +2138,11 @@ async def dashboard_page(
         response.set_cookie(
             csrf.cookie_name(settings),
             csrf_token,
-            max_age=3600,
+            max_age=csrf.COOKIE_MAX_AGE_SECONDS,
             httponly=True,
             secure=settings.session_cookie_secure,
             samesite="lax",
-            path=f"/dashboard/{tenant}",
+            path="/",
         )
     return response
 

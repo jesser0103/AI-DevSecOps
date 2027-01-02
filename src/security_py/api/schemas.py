@@ -249,8 +249,33 @@ class MeResponse(BaseModel):
     email: str | None = None
 
 
+class TenantMembershipResponse(BaseModel):
+    slug: str
+    name: str
+    role: str
+
+
+class CsrfResponse(BaseModel):
+    csrf_token: str
+
+
+class AuthConfigResponse(BaseModel):
+    oidc_enabled: bool
+    dev_login_enabled: bool
+
+
 class SessionRequest(BaseModel):
     token: str = Field(min_length=10)
+
+
+class AuditEventResponse(BaseModel):
+    id: uuid.UUID
+    actor: str
+    action: str
+    resource_type: str
+    resource_id: str | None = None
+    detail: dict[str, Any]
+    created_at: datetime
 
 
 class RepositoryCreate(BaseModel):
@@ -346,6 +371,15 @@ class FindingResponse(BaseModel):
 
 class FindingUpdate(BaseModel):
     remediation_status: _SUPPORTED_REMEDIATION
+    note: str | None = Field(default=None, max_length=300)
+
+    @field_validator("note")
+    @classmethod
+    def _clean_note(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.split())
+        return cleaned[:300] or None
 
 
 class OverrideCreate(BaseModel):

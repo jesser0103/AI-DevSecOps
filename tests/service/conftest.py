@@ -44,6 +44,7 @@ class ServiceContext:
     settings: ServiceSettings
     session_factory: async_sessionmaker[AsyncSession]
     scan_root: Path
+    frontend_dist: Path
     tenant: str
     other_tenant: str
 
@@ -134,6 +135,16 @@ async def service(tmp_path: Path) -> AsyncIterator[ServiceContext]:
 
     scan_root = tmp_path / "scan-root"
     scan_root.mkdir()
+    frontend_dist = tmp_path / "frontend-dist"
+    assets = frontend_dist / "assets"
+    assets.mkdir(parents=True)
+    (frontend_dist / "index.html").write_text(
+        '<!doctype html><html><body><div id="root"></div>'
+        '<script type="module" src="/app/assets/app-abc123.js"></script></body></html>',
+        encoding="utf-8",
+    )
+    (assets / "app-abc123.js").write_text("console.log('spa');\n", encoding="utf-8")
+    (assets / "ui-font.woff2").write_bytes(b"wOF2\x00\x01\x00\x00")
     settings = ServiceSettings(
         database_url=database_url,
         jwt_secret=TEST_SECRET,
@@ -141,6 +152,8 @@ async def service(tmp_path: Path) -> AsyncIterator[ServiceContext]:
         scan_root=scan_root,
         auto_create_schema=True,
         session_cookie_secure=False,
+        dev_login_enabled=True,
+        frontend_dist=frontend_dist,
         worker_poll_seconds=0.01,
         worker_visibility_timeout_seconds=60,
         worker_max_attempts=3,
@@ -193,6 +206,7 @@ async def service(tmp_path: Path) -> AsyncIterator[ServiceContext]:
                 settings=settings,
                 session_factory=session_factory,
                 scan_root=scan_root,
+                frontend_dist=frontend_dist,
                 tenant=tenant_slug,
                 other_tenant=other_tenant_slug,
             )

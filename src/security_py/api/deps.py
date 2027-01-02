@@ -19,9 +19,11 @@ from ..service.metrics import ServiceMetrics
 from ..service.models import Membership, Repository, Tenant
 from ..service.rbac import Permission, Role, has_permission, parse_role
 from ..service.revocation import is_token_revoked, token_jti
+from . import csrf
 
 bearer_scheme = HTTPBearer(auto_error=False)
 BearerCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)]
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 
 
 @dataclass(frozen=True)
@@ -89,17 +91,29 @@ async def principal_from_token(
 
 
 async def get_principal(
+    request: Request,
     credentials: BearerCredentials,
     settings: SettingsDep,
     session: SessionDep,
 ) -> Principal:
-    if credentials is None or not credentials.credentials:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing bearer token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    return await principal_from_token(credentials.credentials, settings, session)
+    """Authenticate API requests with a bearer token or browser session.
+
+    Bearer clients do not need CSRF protection. Cookie-authenticated browser
+    mutations must echo the double-submit token in ``X-CSRF-Token``.
+    """
+    if credentials is not None and credentials.credentials:
+        return await principal_from_token(credentials.credentials, settings, session)
+    cookie = request.cookies.get(settings.session_cookie_name)
+    if cookie:
+        principal = await principal_from_token(cookie, settings, session)
+        if request.method.upper() not in _SAFE_METHODS:
+            csrf.verify_header(request, settings)
+        return principal
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Missing bearer token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 async def get_dashboard_principal(

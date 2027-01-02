@@ -124,7 +124,7 @@ async def _seed_rows(session: AsyncSession, *, insert_revision: bool = True) -> 
 
 
 def test_expected_alembic_revision_matches_packaged_head() -> None:
-    assert restore.expected_alembic_revision() == "4f7a2c9d1e03"
+    assert restore.expected_alembic_revision() == "a8e1c0d44b17"
 
 
 def test_settings_validate_scratch_url_and_live_database_guard(tmp_path: Path) -> None:

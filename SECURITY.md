@@ -1,6 +1,6 @@
 # Security Policy
 
-AI DevSecOps is a Python 3.12+ research project: a five-layer "security mesh" that scans
+SentinelChain is a Python 3.12+ research project: a five-layer "security mesh" that scans
 Python code for OWASP LLM Top 10 style weaknesses, with an optional LLM-assisted auditor.
 It is not a hardened product and has not been independently audited.
 

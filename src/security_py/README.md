@@ -1,6 +1,6 @@
-# 🛡️ Python Security Validator
+# 🛡️ SentinelChain Python Security Validator
 
-A native Python 3.12+ implementation of the 5-layer security mesh for AI-DevSecOps.
+A native Python 3.12+ implementation of the SentinelChain 5-layer security mesh.
 
 ## Features
 

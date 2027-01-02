@@ -449,7 +449,7 @@
   "time": {"from": "now-6h", "to": "now"},
   "timepicker": {},
   "timezone": "browser",
-  "title": "AI DevSecOps · Scan Service",
+  "title": "SentinelChain · Scan Service",
   "uid": "aida-security-service",
   "version": 1
 }

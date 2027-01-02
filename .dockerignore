@@ -20,6 +20,9 @@ scripts/*
 !scripts/forward_policy_reports.py
 docker/fixtures
 docker/observability
+frontend/node_modules
+frontend/dist
+frontend/coverage
 IMPLEMENTATION_ROADMAP.md
 README.md
 compose.yaml

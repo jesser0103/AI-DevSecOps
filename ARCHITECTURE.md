@@ -1,8 +1,8 @@
-# 🏗️ Architecture - Hybrid Governance Platform
+# 🏗️ SentinelChain Architecture - Hybrid Governance Platform
 
 ## Overview
 
-The AI DevSecOps platform is a **5-layer security mesh** that combines deterministic analysis with AI-powered reasoning, persistence, and observability. It features **Taint Handshake** protocol, **Shadow Code detection**, and **Semantic Drift** monitoring.
+The SentinelChain platform is a **5-layer security mesh** that combines deterministic analysis with AI-powered reasoning, persistence, and observability. It features **Taint Handshake** protocol, **Shadow Code detection**, and **Semantic Drift** monitoring.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
